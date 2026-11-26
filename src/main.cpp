@@ -32,8 +32,8 @@
 #define I2S_DOUT      4
 #define I2S_BCLK      5
 #define I2S_LRC       6
-#define AMP_SD        7
-#define AMP_GAIN      13  // Direct straight wire to MAX98357A GAIN (6dB / 9dB / 12dB)
+#define AMP_SD        7   // Via 100k series + 20k to GND (~0.55V = (L+R)/2 mono mix)
+#define AMP_GAIN      13  // Direct to MAX98357A GAIN + 10k to GND (HIGH/3.3V = 6dB, Hi-Z/0.21V = 9dB)
 
 #define ENC_CLK       10
 #define ENC_DT        11
@@ -86,7 +86,7 @@ DNSServer dnsServer;
 
 // RAM-only volatile playback state (persists across Standby, safe default on cold boot)
 const int DEFAULT_BOOT_VOL = 6;
-const int MAX_VOL          = 21;     // Full 0-21 range unlocked at 6dB hardware gain
+const int MAX_VOL          = 21;     // Full 0-21 range unlocked at 6dB / 9dB hardware gain
 int currentIndex           = 0;
 int currentVolume          = DEFAULT_BOOT_VOL;
 
@@ -94,7 +94,7 @@ int currentVolume          = DEFAULT_BOOT_VOL;
 bool apSetupMode   = false;
 bool isStandby     = true;   // Start in Standby on power-up
 bool standbyClock  = true;   // Show dimmed clock in Standby (toggleable)
-int gainMode       = 0;      // 0 = 6dB (HIGH), 1 = 9dB (Floating), 2 = 12dB (LOW)
+int gainMode       = 0;      // 0 = 6dB (INPUT / 10k pull-down @ ~0.21V), 1 = 9dB (OUTPUT HIGH @ 3.3V)
 bool isLive        = false;
 String currentTrack = "";
 String ipAddressStr = "";
@@ -362,21 +362,19 @@ void wakeOledDisplay() {
 }
 
 const char* getGainLabel(int mode) {
-  if (mode == 0) return "6dB";
-  if (mode == 1) return "9dB";
-  return "12dB";
+  return (mode == 0) ? "6dB" : "9dB";
 }
 
+// Requires external 10k resistor between MAX98357A GAIN and GND
 void applyHardwareGain(int mode) {
-  gainMode = constrain(mode, 0, 2);
+  gainMode = constrain(mode, 0, 1);
   if (gainMode == 0) {
+    // 6dB (Default, quieter): Drive HIGH (3.3V)
     pinMode(AMP_GAIN, OUTPUT);
     digitalWrite(AMP_GAIN, HIGH);
-  } else if (gainMode == 1) {
-    pinMode(AMP_GAIN, INPUT);
   } else {
-    pinMode(AMP_GAIN, OUTPUT);
-    digitalWrite(AMP_GAIN, LOW);
+    // 9dB (Boost, louder): Hi-Z input allows external 10k pull-down to GND (~0.21V)
+    pinMode(AMP_GAIN, INPUT);
   }
 }
 
@@ -607,7 +605,7 @@ void syncTop100IfDue(bool force) {
   }
 
   http.useHTTP10(true);
-  http.setUserAgent("ESP32S3-InternetRadio/5.1");
+  http.setUserAgent("ESP32S3-InternetRadio/5.2");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(12000);
 
@@ -1668,7 +1666,7 @@ void setupWebServer() {
     });
 
     server.on("/api/gain", []() {
-      applyHardwareGain((gainMode + 1) % 3);
+      applyHardwareGain((gainMode + 1) % 2);
       prefs.begin("radio", false);
       prefs.putInt("gain", gainMode);
       prefs.end();
@@ -2033,7 +2031,7 @@ void handleMenuSelect() {
     if (menuCursor == 0) {
       openFavoritesMenu();
     } else if (menuCursor == 1) {
-      applyHardwareGain((gainMode + 1) % 3);
+      applyHardwareGain((gainMode + 1) % 2);
       prefs.begin("radio", false);
       prefs.putInt("gain", gainMode);
       prefs.end();
@@ -2108,7 +2106,7 @@ void setup() {
 
   // Read only infrequently changed settings from NVS; volume & channel default safely in RAM
   prefs.begin("radio", true);
-  gainMode     = constrain(prefs.getInt("gain", 0), 0, 2);
+  gainMode     = constrain(prefs.getInt("gain", 0), 0, 1);
   standbyClock = prefs.getBool("clk", true);
   apiUrlStr    = prefs.getString("apiUrl", DEFAULT_API_URL);
   hostnameStr  = sanitizeHostname(prefs.getString("host", defaultHost));
