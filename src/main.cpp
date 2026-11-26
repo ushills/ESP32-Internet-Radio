@@ -73,6 +73,12 @@ struct Station {
   bool isCustom;
 };
 
+struct StreamCheckResult {
+  bool ok;
+  String resolvedUrl;
+  String errorMsg;
+};
+
 std::vector<Station> stations;
 const char* STATIONS_FILE   = "/stations.json";
 const char* DEFAULT_API_URL = "https://de1.api.radio-browser.info/json/stations/search?limit=160&order=clickcount&reverse=true&hidebroken=true";
@@ -89,12 +95,13 @@ const int DEFAULT_BOOT_VOL = 6;
 const int MAX_VOL          = 21;     // Full 0-21 range unlocked at 6dB / 9dB hardware gain
 int currentIndex           = 0;
 int currentVolume          = DEFAULT_BOOT_VOL;
+int pendingTuneIdx         = -1;     // Deferred station index so HTTP handlers never block on I2S
 
 // Flash-persisted infrequent configuration
 bool apSetupMode   = false;
 bool isStandby     = true;   // Start in Standby on power-up
 bool standbyClock  = true;   // Show dimmed clock in Standby (toggleable)
-int gainMode       = 0;      // 0 = 6dB (INPUT / 10k pull-down @ ~0.21V), 1 = 9dB (OUTPUT HIGH @ 3.3V)
+int gainMode       = 0;      // 0 = 6dB (OUTPUT HIGH @ 3.3V), 1 = 9dB (INPUT / 10k pull-down @ ~0.21V)
 bool isLive        = false;
 String currentTrack = "";
 String ipAddressStr = "";
@@ -120,10 +127,15 @@ const unsigned long DROP_DETECT_MS     = 8000;  // 8s stall triggers auto-reconn
 const int MAX_RECONNECT_ATTEMPTS       = 5;
 const unsigned long BACKOFF_DELAYS_MS[MAX_RECONNECT_ATTEMPTS] = { 1500, 3000, 6000, 10000, 15000 };
 
-// OLED Auto-Dimmer (Burn-In Protection)
+// OLED Auto-Dimmer & Scrolling Marquee State
 unsigned long lastUiActivityTime = 0;
 bool oledIsDimmed                = false;
 const unsigned long OLED_DIM_MS  = 30000; // Dim OLED after 30s inactivity
+
+String lastMarqueeSource         = "";
+int marqueeOffset                = 0;
+unsigned long lastMarqueeStepMs  = 0;
+const unsigned long MARQUEE_STEP_MS = 220; // Scroll speed (ms per character)
 
 // UI Menu State Machine
 enum UiScreen {
@@ -149,9 +161,11 @@ const unsigned long RESET_HOLD_MS   = 10000;  // 10.0s: Full Factory Hard Reset
 
 bool btnIsPressed             = false;
 bool turnedWhilePressed       = false;
+bool mutedForHold             = false;
 int lastRawSwState            = HIGH;
 unsigned long lastSwEdgeTime  = 0;
 unsigned long btnPressTime    = 0;
+unsigned long lastHoldDrawMs  = 0;
 int holdStage                 = 0;
 int lastStandbyClockMinute    = -1;
 
@@ -203,10 +217,10 @@ void setOledDimmed(bool dim);
 void wakeOledDisplay();
 void optimizeMemory(bool aggressive = false);
 void checkAndReclaimMemory();
-String resolvePlaylistUrl(const String& rawUrl);
+StreamCheckResult validateAndResolveStream(const String& rawUrl);
 
 // ==========================================
-// 4. Stream Compatibility, Playlist Resolver & Memory Helpers
+// 4. Stream Compatibility, Live URL Validator & Memory Helpers
 // ==========================================
 void optimizeMemory(bool aggressive) {
   for (auto& st : stations) {
@@ -260,6 +274,9 @@ bool isCompatibleCodec(const String& rawCodec) {
 
 bool isCompatibleStreamUrl(const String& url) {
   if (!url.startsWith("http://") && !url.startsWith("https://")) return false;
+  if (url.length() < 11 || url.length() > 320) return false;
+  if (url.indexOf(' ') >= 0) return false;
+
   String lower = url;
   lower.toLowerCase();
   int qPos = lower.indexOf('?');
@@ -271,34 +288,83 @@ bool isCompatibleStreamUrl(const String& url) {
   return true;
 }
 
-// Resolves .m3u or .pls playlist files into the first direct audio stream URL
-String resolvePlaylistUrl(const String& rawUrl) {
+bool isSupportedAudioMime(const String& rawMime) {
+  String m = rawMime;
+  m.trim();
+  m.toLowerCase();
+  if (m.length() == 0) return true; // Raw SHOUTcast/Icecast servers sometimes omit Content-Type
+
+  // Reject HTML error pages, JSON API responses, or HLS playlists
+  if (m.indexOf("text/html") >= 0 ||
+      m.indexOf("application/json") >= 0 ||
+      m.indexOf("application/xml") >= 0 ||
+      m.indexOf("mpegurl") >= 0) {
+    return false;
+  }
+
+  return (
+    m.startsWith("audio/") ||
+    m.indexOf("ogg") >= 0 ||
+    m.indexOf("opus") >= 0 ||
+    m.indexOf("aac") >= 0 ||
+    m.indexOf("mpeg") >= 0 ||
+    m.indexOf("octet-stream") >= 0
+  );
+}
+
+// Validates syntax, resolves .m3u/.pls playlists, and probes HTTP headers before saving/tuning
+StreamCheckResult validateAndResolveStream(const String& rawUrl) {
   String clean = rawUrl;
   clean.trim();
+
+  if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
+    return { false, "", "URL must start with http:// or https://" };
+  }
+  if (clean.indexOf(' ') >= 0 || clean.length() < 11 || clean.length() > 320) {
+    return { false, "", "Malformed URL format" };
+  }
+
   String lower = clean;
   lower.toLowerCase();
   int qPos = lower.indexOf('?');
   String base = (qPos >= 0) ? lower.substring(0, qPos) : lower;
 
-  if (!base.endsWith(".m3u") && !base.endsWith(".pls")) {
-    return clean;
+  if (base.endsWith(".m3u8") || base.endsWith(".asx") || base.endsWith(".wma")) {
+    return { false, "", "HLS (.m3u8) / WMA streams are not supported" };
   }
 
-  HTTPClient http;
-  WiFiClientSecure secureClient;
-  secureClient.setInsecure();
+  // Step 1: If URL points to an .m3u or .pls playlist, extract the first direct stream URL
+  if (base.endsWith(".m3u") || base.endsWith(".pls")) {
+    esp_task_wdt_reset();
+    HTTPClient plsHttp;
+    WiFiClientSecure plsSecure;
+    plsSecure.setInsecure();
 
-  if (clean.startsWith("https://")) {
-    http.begin(secureClient, clean);
-  } else {
-    http.begin(clean);
-  }
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setTimeout(6000);
+    if (clean.startsWith("https://")) {
+      if (ESP.getMaxAllocHeap() < TLS_MIN_BLOCK_BYTES) {
+        return { false, "", "Low RAM for HTTPS playlist; use http:// URL" };
+      }
+      plsHttp.begin(plsSecure, clean);
+    } else {
+      plsHttp.begin(clean);
+    }
 
-  int code = http.GET();
-  if (code == 200) {
-    String body = http.getString();
+    plsHttp.setUserAgent("ESP32S3-InternetRadio/5.4");
+    plsHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    plsHttp.setTimeout(4000);
+
+    int code = plsHttp.GET();
+    esp_task_wdt_reset();
+
+    if (code != 200) {
+      plsHttp.end();
+      return { false, "", "Playlist unreachable (HTTP " + String(code) + ")" };
+    }
+
+    String body = plsHttp.getString();
+    plsHttp.end();
+
+    String extracted = "";
     int start = 0;
     while (start < (int)body.length()) {
       int end = body.indexOf('\n', start);
@@ -313,14 +379,66 @@ String resolvePlaylistUrl(const String& rawUrl) {
         line.trim();
       }
       if (line.startsWith("http://") || line.startsWith("https://")) {
-        http.end();
-        Serial.printf("[PLS] Resolved %s -> %s\n", clean.c_str(), line.c_str());
-        return line;
+        extracted = line;
+        break;
       }
     }
+
+    if (extracted.length() == 0) {
+      return { false, "", "No valid stream URL found inside playlist" };
+    }
+    clean = extracted;
   }
-  http.end();
-  return clean;
+
+  if (!isCompatibleStreamUrl(clean)) {
+    return { false, "", "Unsupported stream format inside playlist" };
+  }
+
+  // Step 2: Live header probe (connects, checks HTTP status + Content-Type, closes immediately)
+  esp_task_wdt_reset();
+  HTTPClient http;
+  WiFiClientSecure secureClient;
+  secureClient.setInsecure();
+
+  if (clean.startsWith("https://")) {
+    if (ESP.getMaxAllocHeap() < TLS_MIN_BLOCK_BYTES) {
+      return { false, "", "Low RAM for HTTPS probe; try http:// URL" };
+    }
+    http.begin(secureClient, clean);
+  } else {
+    http.begin(clean);
+  }
+
+  const char* headerKeys[] = { "Content-Type", "icy-name", "icy-br" };
+  http.collectHeaders(headerKeys, 3);
+  http.setUserAgent("ESP32S3-InternetRadio/5.4");
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(4500);
+  http.addHeader("Icy-MetaData", "1");
+
+  int httpCode = http.GET();
+  esp_task_wdt_reset();
+
+  if (httpCode <= 0) {
+    http.end();
+    return { false, "", "Connection failed (" + http.errorToString(httpCode) + ")" };
+  }
+
+  if (httpCode != 200 && httpCode != 206) {
+    http.end();
+    return { false, "", "Stream rejected request (HTTP " + String(httpCode) + ")" };
+  }
+
+  String contentType = http.header("Content-Type");
+  String icyName     = http.header("icy-name");
+  http.end(); // Close socket immediately without downloading endless audio stream
+
+  if (icyName.length() == 0 && !isSupportedAudioMime(contentType)) {
+    return { false, "", "Not an audio stream (" + contentType + ")" };
+  }
+
+  Serial.printf("[CHECK] Verified stream OK: %s (Type: %s)\n", clean.c_str(), contentType.c_str());
+  return { true, clean, "" };
 }
 
 String getDefaultHostname() {
@@ -420,6 +538,8 @@ void renderStandbyClock() {
 void enterStandby() {
   isStandby = true;
   isLive = false;
+  mutedForHold = false;
+  pendingTuneIdx = -1;
   reconnectAtTime = 0;
 
   audio.stopSong();
@@ -441,6 +561,7 @@ void enterStandby() {
 
 void wakeFromStandby() {
   isStandby = false;
+  mutedForHold = false;
   currentScreen = SCREEN_PLAYER;
 
   noInterrupts();
@@ -539,11 +660,14 @@ void loadStationsFromFS() {
     st.url        = obj["u"] | "";
     st.isFavorite = obj["f"] | false;
     st.isCustom   = obj["c"] | false;
-    if (st.url.length() > 0) {
+    if (isCompatibleStreamUrl(st.url)) {
       stations.push_back(st);
     }
   }
-  if (stations.empty()) seedDefaultStations();
+  if (stations.empty()) {
+    seedDefaultStations();
+    saveStationsToFS();
+  }
   stations.shrink_to_fit();
 }
 
@@ -605,7 +729,7 @@ void syncTop100IfDue(bool force) {
   }
 
   http.useHTTP10(true);
-  http.setUserAgent("ESP32S3-InternetRadio/5.2");
+  http.setUserAgent("ESP32S3-InternetRadio/5.4");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(12000);
 
@@ -692,8 +816,30 @@ void syncTop100IfDue(bool force) {
 }
 
 // ==========================================
-// 7. OLED Rendering
+// 7. OLED Rendering & Horizontal Marquee Helper
 // ==========================================
+String getMarqueeWindow(const String& text, int maxChars = 21) {
+  if ((int)text.length() <= maxChars) {
+    lastMarqueeSource = text;
+    marqueeOffset = 0;
+    return text;
+  }
+  if (text != lastMarqueeSource) {
+    lastMarqueeSource = text;
+    marqueeOffset = 0;
+    lastMarqueeStepMs = millis();
+  }
+  String padded = text + "   *   ";
+  int loopLen = padded.length();
+  int start = marqueeOffset % loopLen;
+  String win = "";
+  win.reserve(maxChars);
+  for (int i = 0; i < maxChars; i++) {
+    win += padded[(start + i) % loopLen];
+  }
+  return win;
+}
+
 void drawScrollableList(const char* title, const std::vector<String>& items, int cursor, const char* rightBadge = nullptr) {
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
@@ -736,6 +882,9 @@ void drawScrollableList(const char* title, const std::vector<String>& items, int
 }
 
 void drawHoldOverlay(unsigned long heldMs) {
+  if (millis() - lastHoldDrawMs < 120) return;
+  lastHoldDrawMs = millis();
+
   wakeOledDisplay();
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
@@ -842,10 +991,12 @@ void renderScreen(const char* toastMsg) {
       display.print(MAX_RECONNECT_ATTEMPTS);
       display.println(")");
     } else if (currentTrack.length() > 0) {
-      display.println(currentTrack.substring(0, 21));
+      display.println(getMarqueeWindow(currentTrack, 21));
+    } else if (isLive) {
+      String fallbackScroll = st.name + " - Live Internet Radio (" + st.url + ")";
+      display.println(getMarqueeWindow(fallbackScroll, 21));
     } else {
-      display.print("IP: ");
-      display.println(ipAddressStr);
+      display.println("Buffering stream...");
     }
 
     display.setCursor(0, 52);
@@ -929,6 +1080,8 @@ input,select{padding:10px;margin:4px 0;border-radius:6px;border:1px solid #3f3f4
 .st-name{font-weight:bold;font-size:14px}.st-url{font-size:11px;color:#a1a1aa;word-break:break-all}
 .actions{white-space:nowrap}
 .hint{font-size:12px;color:#a1a1aa;margin-top:4px}
+.err-box{background:#450a0a;border:1px solid #dc2626;color:#fecaca;padding:8px 10px;border-radius:6px;font-size:12px;margin-top:8px;display:none}
+.ok-box{background:#064e3b;border:1px solid #059669;color:#a7f3d0;padding:8px 10px;border-radius:6px;font-size:12px;margin-top:8px;display:none}
 .track-line{font-size:12px;color:#93c5fd;margin-top:4px;min-height:16px}
 .api-banner{background:#172554;border:1px solid #1d4ed8;color:#bfdbfe;padding:8px 12px;border-radius:6px;font-size:12px;margin:8px 0;display:flex;justify-content:space-between;align-items:center;gap:8px}
 details.settings-fold{background:#1e1e22;border-radius:8px;margin-bottom:16px;border:1px solid #2e2e34;overflow:hidden}
@@ -972,6 +1125,17 @@ function barClass(pct) {
   return 'bar-fill';
 }
 
+function showCustomFeedback(isErr, msg) {
+  const errEl = document.getElementById('customErr');
+  const okEl = document.getElementById('customOk');
+  errEl.style.display = 'none';
+  okEl.style.display = 'none';
+  if (!msg) return;
+  const target = isErr ? errEl : okEl;
+  target.textContent = msg;
+  target.style.display = 'block';
+}
+
 async function apiAction(url) {
   try {
     const res = await fetch(url);
@@ -1009,24 +1173,44 @@ async function addCustomStation(ev) {
   const url = uEl.value.trim();
   if (!name || !url) return;
 
+  showCustomFeedback(false, '');
+  if (!/^https?:\/\/\S+$/i.test(url)) {
+    showCustomFeedback(true, 'Please enter a valid http:// or https:// stream URL.');
+    return;
+  }
+
   btn.disabled = true;
-  btn.textContent = 'Resolving & Adding...';
+  btn.textContent = 'Verifying Stream & Adding...';
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+
   try {
     const body = new URLSearchParams({ name, url, play: '1', fav: '1' });
     const res = await fetch('/api/import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString()
+      body: body.toString(),
+      signal: ctrl.signal
     });
-    if (res.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
       nEl.value = '';
       uEl.value = '';
+      showCustomFeedback(false, 'Verified & added "' + name + '"!');
       await loadStations();
       await pollStatus();
+    } else {
+      showCustomFeedback(true, 'Rejected: ' + (data.error || ('HTTP ' + res.status)));
     }
-  } catch (e) {}
-  btn.disabled = false;
-  btn.textContent = 'Add & Save to Favorites';
+  } catch (e) {
+    showCustomFeedback(true, e.name === 'AbortError'
+      ? 'Stream verification timed out (host did not respond).'
+      : 'Network error while verifying stream.');
+  } finally {
+    clearTimeout(timer);
+    btn.disabled = false;
+    btn.textContent = 'Add & Save to Favorites';
+  }
 }
 
 async function saveTimezone(ev) {
@@ -1290,12 +1474,15 @@ async function importStation(apiIdx, playNow, favNow) {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString()
     });
-    if (res.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
       await loadStations();
       await pollStatus();
       if (!playNow) {
         renderApiResults(lastApiQuery);
       }
+    } else {
+      alert('Cannot add station: ' + (data.error || ('HTTP ' + res.status)));
     }
   } catch (e) {}
 }
@@ -1559,9 +1746,11 @@ void handleAdminPage() {
             "</div><div id=\"channelList\"><div class=\"hint\">Loading channels...</div></div></div>");
 
   body += F("<div class=\"card\"><h3>Add Custom Station</h3><form onsubmit=\"addCustomStation(event)\">"
-            "<input id=\"customName\" placeholder=\"Station Name (e.g. BBC Radio 6 Music)\" required>"
+            "<input id=\"customName\" placeholder=\"Station Name (e.g. BBC World Service)\" required>"
             "<input id=\"customUrl\" placeholder=\"Stream or Playlist URL (.mp3, .aac, .m3u, .pls)\" required>"
-            "<button id=\"customBtn\" class=\"btn btn-blue\" style=\"width:100%;margin-top:6px;padding:10px\" type=\"submit\">Add &amp; Save to Favorites</button></form></div>");
+            "<button id=\"customBtn\" class=\"btn btn-blue\" style=\"width:100%;margin-top:6px;padding:10px\" type=\"submit\">Add &amp; Save to Favorites</button>"
+            "<div id=\"customErr\" class=\"err-box\"></div>"
+            "<div id=\"customOk\" class=\"ok-box\"></div></form></div>");
 
   body += F("<details class=\"settings-fold\" ontoggle=\"if(this.open)loadMemory(false)\"><summary>Settings</summary><div class=\"settings-body\">"
             "<div class=\"settings-section\"><h4>Memory &amp; Storage</h4>"
@@ -1704,21 +1893,14 @@ void setupWebServer() {
       }
     });
 
+    // Defer tuning to main loop so HTTP response returns immediately without blocking
     server.on("/api/play", []() {
       int i = server.arg("i").toInt();
-      if (i >= 0 && i < (int)stations.size()) {
-        if (isStandby) {
-          isStandby = false;
-          applyHardwareGain(gainMode);
-          audio.setVolume(currentVolume);
-          digitalWrite(AMP_SD, HIGH);
-          delay(25);
-        }
-        currentScreen = SCREEN_PLAYER;
-        tuneToStation(i, false);
+      if (i >= 0 && i < (int)stations.size() && isCompatibleStreamUrl(stations[i].url)) {
+        pendingTuneIdx = i;
         server.send(200, "application/json", "{\"ok\":true}");
       } else {
-        server.send(400, "application/json", "{\"error\":\"invalid index\"}");
+        server.send(400, "application/json", "{\"error\":\"invalid station\"}");
       }
     });
 
@@ -1751,6 +1933,7 @@ void setupWebServer() {
       }
     });
 
+    // Validates stream reachability & audio MIME type BEFORE saving to flash or tuning
     server.on("/api/import", HTTP_POST, []() {
       String n = server.arg("name");
       String rawU = server.arg("url");
@@ -1759,43 +1942,65 @@ void setupWebServer() {
       n.trim();
       rawU.trim();
 
-      if (n.length() > 0 && rawU.length() > 0) {
-        String u = resolvePlaylistUrl(rawU);
-        int foundIdx = -1;
-        for (size_t i = 0; i < stations.size(); i++) {
-          if (stations[i].url == u) {
-            foundIdx = (int)i;
-            break;
-          }
-        }
-
-        if (foundIdx < 0) {
-          stations.insert(stations.begin(), { n, u, favNow, true });
-          foundIdx = 0;
-          if (!isStandby && currentIndex >= 0) currentIndex++;
-        } else if (favNow) {
-          stations[foundIdx].isFavorite = true;
-        }
-
-        saveStationsToFS();
-
-        if (playNow) {
-          if (isStandby) {
-            isStandby = false;
-            applyHardwareGain(gainMode);
-            audio.setVolume(currentVolume);
-            digitalWrite(AMP_SD, HIGH);
-            delay(25);
-          }
-          currentScreen = SCREEN_PLAYER;
-          tuneToStation(foundIdx, false);
-        } else {
-          renderScreen();
-        }
-        server.send(200, "application/json", "{\"ok\":true,\"index\":" + String(foundIdx) + "}");
-      } else {
-        server.send(400, "application/json", "{\"error\":\"missing name or url\"}");
+      if (n.length() == 0 || rawU.length() == 0) {
+        server.send(400, "application/json", "{\"error\":\"Station name and URL are required\"}");
+        return;
       }
+
+      if (n.length() > 48) n = n.substring(0, 48);
+
+      // Pause active stream briefly during validation probe to free bandwidth & heap
+      bool wasActive = (!isStandby && isLive);
+      if (wasActive) {
+        digitalWrite(AMP_SD, LOW);
+        audio.stopSong();
+      }
+
+      StreamCheckResult check = validateAndResolveStream(rawU);
+
+      if (!check.ok) {
+        if (wasActive) {
+          digitalWrite(AMP_SD, HIGH);
+          pendingTuneIdx = currentIndex;
+        }
+        JsonDocument errDoc;
+        errDoc["error"] = check.errorMsg;
+        char errBuf[256];
+        serializeJson(errDoc, errBuf, sizeof(errBuf));
+        server.send(400, "application/json", errBuf);
+        return;
+      }
+
+      String u = check.resolvedUrl;
+      int foundIdx = -1;
+      for (size_t i = 0; i < stations.size(); i++) {
+        if (stations[i].url == u) {
+          foundIdx = (int)i;
+          break;
+        }
+      }
+
+      if (foundIdx < 0) {
+        stations.insert(stations.begin(), { n, u, favNow, true });
+        foundIdx = 0;
+        if (!isStandby && currentIndex >= 0) currentIndex++;
+      } else {
+        stations[foundIdx].name = n;
+        if (favNow) stations[foundIdx].isFavorite = true;
+      }
+
+      saveStationsToFS();
+
+      if (playNow) {
+        pendingTuneIdx = foundIdx;
+      } else if (wasActive) {
+        digitalWrite(AMP_SD, HIGH);
+        pendingTuneIdx = currentIndex;
+      } else {
+        renderScreen();
+      }
+
+      server.send(200, "application/json", "{\"ok\":true,\"index\":" + String(foundIdx) + "}");
     });
 
     server.on("/api/backup", []() {
@@ -1824,14 +2029,14 @@ void setupWebServer() {
         String url  = obj["u"] | obj["url"]  | "";
         name.trim();
         url.trim();
-        if (name.length() > 0 && url.length() > 0) {
+        if (name.length() > 0 && isCompatibleStreamUrl(url)) {
           bool fav  = obj["f"] | obj["isFavorite"] | true;
           bool cust = obj["c"] | obj["isCustom"]   | true;
           restored.push_back({ name, url, fav, cust });
         }
       }
       if (restored.empty()) {
-        server.send(400, "application/json", "{\"error\":\"no valid stations\"}");
+        server.send(400, "application/json", "{\"error\":\"no valid compatible stations\"}");
         return;
       }
       stations = std::move(restored);
@@ -1962,9 +2167,17 @@ void tuneToStation(int idx, bool isRetry) {
   isLive = false;
   streamDead = false;
   reconnectAtTime = 0;
+
+  if (!isCompatibleStreamUrl(stations[currentIndex].url)) {
+    streamDead = true;
+    renderScreen("Invalid Stream URL");
+    return;
+  }
+
   if (!isRetry) {
     reconnectAttempts = 0;
     currentTrack = "";
+    marqueeOffset = 0;
   }
   tuneStartTime = millis();
   lastStreamDataTime = millis();
@@ -2177,6 +2390,7 @@ void setup() {
 
   audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
   audio.setVolume(currentVolume);
+  audio.setTone(-3, 0, 2); // Gentle low-end trim (-3dB) & vocal presence (+2dB) for speech clarity
 
   Serial.printf("[MEM] Free Heap: %u / %u bytes (Min free: %u, Max block: %u)\n",
                 ESP.getFreeHeap(), ESP.getHeapSize(), ESP.getMinFreeHeap(), ESP.getMaxAllocHeap());
@@ -2218,6 +2432,23 @@ void loop() {
   }
 
   server.handleClient();
+
+  // Process deferred Web UI tune requests safely outside the HTTP handler
+  if (pendingTuneIdx >= 0) {
+    int targetIdx = pendingTuneIdx;
+    pendingTuneIdx = -1;
+    if (targetIdx < (int)stations.size()) {
+      if (isStandby) {
+        isStandby = false;
+        applyHardwareGain(gainMode);
+        audio.setVolume(currentVolume);
+        digitalWrite(AMP_SD, HIGH);
+        delay(25);
+      }
+      currentScreen = SCREEN_PLAYER;
+      tuneToStation(targetIdx, false);
+    }
+  }
 
   // ------------------------------------------
   // B. Standby (Soft Off) Mode + Dimmed Clock
@@ -2279,6 +2510,13 @@ void loop() {
   // Auto-dim OLED after 30s of inactivity to prevent burn-in
   if (!oledIsDimmed && !pressed && currentScreen == SCREEN_PLAYER && (millis() - lastUiActivityTime >= OLED_DIM_MS)) {
     setOledDimmed(true);
+  }
+
+  // Smooth horizontal marquee scroll tick for Now Playing / Station Info
+  if (!pressed && currentScreen == SCREEN_PLAYER && lastMarqueeSource.length() > 21 && (millis() - lastMarqueeStepMs >= MARQUEE_STEP_MS)) {
+    lastMarqueeStepMs = millis();
+    marqueeOffset++;
+    renderScreen();
   }
 
   // Stream Auto-Reconnect with Progressive Backoff & Dead-Stream Watchdog
@@ -2364,12 +2602,14 @@ void loop() {
     }
   }
 
-  // 3. Multi-Stage Debounced Pushbutton Handler (1s Fav/Exit, 3s Standby, 10s Hard Reset)
+  // 3. Multi-Stage Debounced Pushbutton Handler (Mute on Hold, 1s Fav/Exit, 3s Standby, 10s Hard Reset)
   if (pressed) {
     if (btnPressTime == 0) {
       btnPressTime = millis();
       holdStage = 0;
       turnedWhilePressed = false;
+      mutedForHold = false;
+      lastHoldDrawMs = 0;
       wakeOledDisplay();
     } else if (!turnedWhilePressed) {
       unsigned long held = millis() - btnPressTime;
@@ -2377,9 +2617,17 @@ void loop() {
       if (held >= RESET_HOLD_MS) {
         performHardReset();
       } else if (held >= STANDBY_HOLD_MS) {
+        if (!mutedForHold) {
+          digitalWrite(AMP_SD, LOW);
+          mutedForHold = true;
+        }
         holdStage = 2;
         drawHoldOverlay(held);
       } else if (held >= FAV_HOLD_MS) {
+        if (!mutedForHold) {
+          digitalWrite(AMP_SD, LOW);
+          mutedForHold = true;
+        }
         holdStage = 1;
         drawHoldOverlay(held);
       }
@@ -2390,7 +2638,12 @@ void loop() {
     if (turnedWhilePressed) {
       turnedWhilePressed = false;
       holdStage = 0;
+      if (mutedForHold) {
+        digitalWrite(AMP_SD, HIGH);
+        mutedForHold = false;
+      }
     } else if (holdStage == 2) {
+      mutedForHold = false;
       enterStandby();
     } else if (holdStage == 1) {
       if (currentScreen == SCREEN_PLAYER && !stations.empty()) {
@@ -2401,7 +2654,15 @@ void loop() {
         currentScreen = SCREEN_PLAYER;
         renderScreen();
       }
+      if (mutedForHold) {
+        digitalWrite(AMP_SD, HIGH);
+        mutedForHold = false;
+      }
     } else {
+      if (mutedForHold) {
+        digitalWrite(AMP_SD, HIGH);
+        mutedForHold = false;
+      }
       if (currentScreen == SCREEN_PLAYER) {
         openFavoritesMenu();
       } else {
@@ -2429,6 +2690,7 @@ void audio_info(const char* info) {
       buf[len] = '\0';
       if (currentTrack != buf) {
         currentTrack = buf;
+        marqueeOffset = 0;
         if (currentScreen == SCREEN_PLAYER) renderScreen();
       }
     }
