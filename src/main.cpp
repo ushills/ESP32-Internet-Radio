@@ -555,6 +555,16 @@ void wakeFromStandby() {
   tuneToStation(currentIndex, false);
 }
 
+void clearFactorySettings() {
+  prefs.begin("wifi", false);
+  prefs.clear();
+  prefs.end();
+  prefs.begin("radio", false);
+  prefs.clear();
+  prefs.end();
+  LittleFS.remove(STATIONS_FILE);
+}
+
 void performHardReset() {
   setOledDimmed(false);
   display.clearDisplay();
@@ -569,9 +579,7 @@ void performHardReset() {
   audio.stopSong();
   digitalWrite(AUDIO_MUTE, LOW);
 
-  prefs.begin("wifi", false);  prefs.clear(); prefs.end();
-  prefs.begin("radio", false); prefs.clear(); prefs.end();
-  LittleFS.remove(STATIONS_FILE);
+  clearFactorySettings();
 
   delay(800);
   ESP.restart();
@@ -1207,6 +1215,20 @@ async function saveTimezone(ev) {
   } catch (e) {}
 }
 
+async function factoryReset() {
+  if (!confirm('Factory reset will erase saved WiFi credentials, radio settings, and stations, then reboot into WiFi setup. Continue?')) return;
+  const button = document.getElementById('factoryResetBtn');
+  if (button) button.disabled = true;
+  try {
+    const res = await fetch('/api/factory-reset', { method: 'POST' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    alert('Factory reset started. Reconnect to the radio WiFi setup network after it reboots.');
+  } catch (e) {
+    if (button) button.disabled = false;
+    alert('Factory reset request failed: ' + e.message);
+  }
+}
+
 async function restoreBackup(ev) {
   ev.preventDefault();
   const fileInput = document.getElementById('backupFile');
@@ -1799,7 +1821,9 @@ void handleAdminPage() {
 
   body += F("<div class=\"settings-section\"><h4>Network</h4>"
             "<a class=\"btn btn-red\" style=\"width:100%;box-sizing:border-box;text-align:center;padding:10px\" href=\"/resetwifi\" onclick=\"return confirm('Clear WiFi and reboot into Setup AP?')\">Reset WiFi</a>"
-            "<div class=\"hint\">Clears saved Wi-Fi credentials and reboots into captive setup mode.</div></div></div></details>");
+            "<div class=\"hint\">Clears saved Wi-Fi credentials and reboots into captive setup mode.</div>"
+            "<button id=\"factoryResetBtn\" class=\"btn btn-red\" style=\"width:100%;box-sizing:border-box;margin-top:8px;padding:10px\" onclick=\"factoryReset()\">Factory Reset</button>"
+            "<div class=\"hint\">Erases saved Wi-Fi, radio settings, and stations, then reboots into setup mode.</div></div></div></details>");
 
   server.sendContent(body);
   server.sendContent_P(ADMIN_SCRIPT);
@@ -2132,6 +2156,15 @@ void setupWebServer() {
       prefs.begin("wifi", false);
       prefs.clear();
       prefs.end();
+      ESP.restart();
+    });
+
+    server.on("/api/factory-reset", HTTP_POST, []() {
+      server.send(200, "application/json", "{\"ok\":true}");
+      audio.stopSong();
+      digitalWrite(AUDIO_MUTE, LOW);
+      clearFactorySettings();
+      delay(800);
       ESP.restart();
     });
 
