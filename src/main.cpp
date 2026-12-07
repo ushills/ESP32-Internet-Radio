@@ -8,6 +8,7 @@
 #include <WiFiClientSecure.h>
 #include <Update.h>
 #include <nvs_flash.h>
+#include <esp_ota_ops.h>
 #include <esp_task_wdt.h>
 #include <esp_heap_caps.h>
 #include <ArduinoJson.h>
@@ -23,6 +24,10 @@
 #include "Audio.h"
 #include <time.h>
 #include <vector>
+
+#if !defined(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE) || !CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+#error "OTA rollback must be enabled in the ESP32 bootloader configuration"
+#endif
 
 // ==========================================
 // 2. PSRAM Allocator for Large JSON Payloads
@@ -134,6 +139,9 @@ unsigned long btnPressTime    = 0;
 unsigned long lastHoldDrawMs  = 0;
 int holdStage                 = 0;
 int lastStandbyClockMinute    = -1;
+bool firmwarePendingValidation = false;
+unsigned long firmwareValidationStart = 0;
+const unsigned long FIRMWARE_VALIDATION_DELAY_MS = 30000;
 
 // Interrupt-Driven Quadrature Encoder Decoder (Gray-Code State Table)
 const int8_t ENC_STATES[] = {
@@ -175,6 +183,8 @@ void renderStandbyClock();
 void enterStandby();
 void wakeFromStandby();
 void performHardReset();
+void beginFirmwareValidation();
+void validateFirmwareIfReady();
 void openFavoritesMenu();
 void applyHardwareGain(int mode);
 void setOledDimmed(bool dim);
@@ -2342,6 +2352,41 @@ bool updateDebouncedButton() {
   return btnIsPressed;
 }
 
+void beginFirmwareValidation() {
+  const esp_partition_t* runningPartition = esp_ota_get_running_partition();
+  esp_ota_img_states_t state;
+  esp_err_t err = runningPartition
+    ? esp_ota_get_state_partition(runningPartition, &state)
+    : ESP_ERR_NOT_FOUND;
+  if (err != ESP_OK) {
+    Serial.printf("[OTA] Could not inspect running image state: %s\n", esp_err_to_name(err));
+    return;
+  }
+
+  firmwarePendingValidation = state == ESP_OTA_IMG_PENDING_VERIFY;
+  if (firmwarePendingValidation) {
+    firmwareValidationStart = millis();
+    Serial.println("[OTA] New firmware pending validation; allowing 30 seconds for startup checks.");
+  }
+}
+
+void validateFirmwareIfReady() {
+  if (!firmwarePendingValidation ||
+      millis() - firmwareValidationStart < FIRMWARE_VALIDATION_DELAY_MS) {
+    return;
+  }
+
+  esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+  if (err != ESP_OK) {
+    Serial.printf("[OTA] Could not mark firmware valid: %s\n", esp_err_to_name(err));
+    firmwarePendingValidation = false;
+    return;
+  }
+
+  firmwarePendingValidation = false;
+  Serial.println("[OTA] Firmware startup validation passed.");
+}
+
 // ==========================================
 // 11. Setup & Main Loop
 // ==========================================
@@ -2428,6 +2473,7 @@ void setup() {
     dnsServer.start(53, "*", WiFi.softAPIP());
     setupWebServer();
     renderScreen();
+    beginFirmwareValidation();
     return;
   }
 
@@ -2455,10 +2501,12 @@ void setup() {
                 LittleFS.usedBytes(), LittleFS.totalBytes());
 
   renderScreen();
+  beginFirmwareValidation();
 }
 
 void loop() {
   esp_task_wdt_reset();
+  validateFirmwareIfReady();
   bool pressed = updateDebouncedButton();
 
   // Periodic Dynamic RAM & Fragmentation Watchdog (every 10s)

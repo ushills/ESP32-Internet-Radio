@@ -129,6 +129,7 @@ Once the radio is running on your Wi-Fi network, future updates do not require a
 2. Open the radio's Web UI (`http://<hostname>.local` or its IP address) and expand **Settings**.
 3. Under **Firmware Update (OTA)**, select `firmware.bin` and click **Upload & Flash firmware.bin**.
 4. The OLED will display `OTA UPDATING...` and reboot automatically once flashing completes (preserving your saved Wi-Fi credentials, favorites, and settings).
+5. The new firmware must run its main loop for 30 seconds to be marked valid. If it crashes or resets before then, the ESP32-S3 OTA bootloader rolls back to the previous firmware. This requires the configured dual-OTA partition table and rollback-enabled bootloader.
 
 ---
 
