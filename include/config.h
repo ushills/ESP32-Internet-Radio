@@ -3,6 +3,19 @@
 #include <stdint.h>
 
 // Hardware pins and display dimensions
+#define DISPLAY_TYPE_SSD1306 0
+#define DISPLAY_TYPE_SH1106  1
+#ifndef DISPLAY_TYPE
+#define DISPLAY_TYPE DISPLAY_TYPE_SSD1306
+#endif
+
+#if DISPLAY_TYPE != DISPLAY_TYPE_SSD1306 && DISPLAY_TYPE != DISPLAY_TYPE_SH1106
+#error "DISPLAY_TYPE must be DISPLAY_TYPE_SSD1306 or DISPLAY_TYPE_SH1106"
+#endif
+
+#define DISPLAY_WHITE 1
+#define DISPLAY_BLACK 0
+
 #define I2C_SDA       8
 #define I2C_SCL       9
 #define SCREEN_WIDTH  128

@@ -15,7 +15,11 @@
 #include <LittleFS.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
+#if DISPLAY_TYPE == DISPLAY_TYPE_SH1106
+#include <Adafruit_SH110X.h>
+#else
 #include <Adafruit_SSD1306.h>
+#endif
 #include "Audio.h"
 #include <time.h>
 #include <vector>
@@ -61,7 +65,11 @@ struct StreamCheckResult {
 };
 
 std::vector<Station> stations;
+#if DISPLAY_TYPE == DISPLAY_TYPE_SH1106
+Adafruit_SH1106G display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+#else
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+#endif
 Audio audio;
 Preferences prefs;
 WebServer server(80);
@@ -424,8 +432,12 @@ String sanitizeHostname(const String& raw) {
 void setOledDimmed(bool dim) {
   if (oledIsDimmed == dim) return;
   oledIsDimmed = dim;
+#if DISPLAY_TYPE == DISPLAY_TYPE_SH1106
+  display.setContrast(dim ? 0x05 : 0xCF);
+#else
   display.ssd1306_command(SSD1306_SETCONTRAST);
   display.ssd1306_command(dim ? 0x05 : 0xCF);
+#endif
 }
 
 void wakeOledDisplay() {
@@ -461,7 +473,7 @@ void renderStandbyClock() {
 
   setOledDimmed(true);
   display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
+  display.setTextColor(DISPLAY_WHITE);
 
   struct tm timeinfo;
   if (getLocalTime(&timeinfo, 100)) {
@@ -504,7 +516,7 @@ void enterStandby() {
 
   setOledDimmed(false);
   display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
+  display.setTextColor(DISPLAY_WHITE);
   display.setTextSize(1);
   display.setCursor(36, 28);
   display.println("RADIO OFF");
@@ -536,7 +548,7 @@ void wakeFromStandby() {
 void performHardReset() {
   setOledDimmed(false);
   display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
+  display.setTextColor(DISPLAY_WHITE);
   display.setTextSize(1);
   display.setCursor(10, 20);
   display.println("HARD FACTORY RESET");
@@ -798,7 +810,7 @@ String getMarqueeWindow(const String& text, int maxChars = 21) {
 
 void drawScrollableList(const char* title, const std::vector<String>& items, int cursor, const char* rightBadge = nullptr) {
   display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
+  display.setTextColor(DISPLAY_WHITE);
   display.setTextSize(1);
 
   display.setCursor(0, 0);
@@ -808,7 +820,7 @@ void drawScrollableList(const char* title, const std::vector<String>& items, int
     display.setCursor(max(0, badgeX), 0);
     display.print(rightBadge);
   }
-  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+  display.drawLine(0, 10, 127, 10, DISPLAY_WHITE);
 
   int total = items.size();
   if (total == 0) {
@@ -825,10 +837,10 @@ void drawScrollableList(const char* title, const std::vector<String>& items, int
     int idx = startIdx + row;
     int y = 13 + row * 10;
     if (idx == cursor) {
-      display.fillRect(0, y - 1, 128, 10, SSD1306_WHITE);
-      display.setTextColor(SSD1306_BLACK);
+      display.fillRect(0, y - 1, 128, 10, DISPLAY_WHITE);
+      display.setTextColor(DISPLAY_BLACK);
     } else {
-      display.setTextColor(SSD1306_WHITE);
+      display.setTextColor(DISPLAY_WHITE);
     }
     display.setCursor(2, y);
     display.print(items[idx].substring(0, 20));
@@ -842,7 +854,7 @@ void drawHoldOverlay(unsigned long heldMs) {
 
   wakeOledDisplay();
   display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
+  display.setTextColor(DISPLAY_WHITE);
   display.setTextSize(1);
 
   if (heldMs >= STANDBY_HOLD_MS) {
@@ -855,8 +867,8 @@ void drawHoldOverlay(unsigned long heldMs) {
     display.println("s");
 
     int bar = map(constrain(heldMs, STANDBY_HOLD_MS, RESET_HOLD_MS), STANDBY_HOLD_MS, RESET_HOLD_MS, 0, 124);
-    display.drawRect(0, 44, 128, 10, SSD1306_WHITE);
-    display.fillRect(2, 46, bar, 6, SSD1306_WHITE);
+    display.drawRect(0, 44, 128, 10, DISPLAY_WHITE);
+    display.fillRect(2, 46, bar, 6, DISPLAY_WHITE);
   } else {
     int secsLeft = max(1, (int)((STANDBY_HOLD_MS - heldMs + 999) / 1000));
     display.setCursor(0, 8);
@@ -871,8 +883,8 @@ void drawHoldOverlay(unsigned long heldMs) {
     display.println("s");
 
     int bar = map(constrain(heldMs, FAV_HOLD_MS, STANDBY_HOLD_MS), FAV_HOLD_MS, STANDBY_HOLD_MS, 0, 124);
-    display.drawRect(0, 44, 128, 10, SSD1306_WHITE);
-    display.fillRect(2, 46, bar, 6, SSD1306_WHITE);
+    display.drawRect(0, 44, 128, 10, DISPLAY_WHITE);
+    display.fillRect(2, 46, bar, 6, DISPLAY_WHITE);
   }
   display.display();
 }
@@ -881,11 +893,11 @@ void renderScreen(const char* toastMsg) {
   if (apSetupMode) {
     setOledDimmed(false);
     display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
+    display.setTextColor(DISPLAY_WHITE);
     display.setTextSize(1);
     display.setCursor(0, 0);
     display.println("WIFI SETUP MODE");
-    display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+    display.drawLine(0, 10, 127, 10, DISPLAY_WHITE);
     display.setCursor(0, 16);
     display.println("1. Join WiFi:");
     display.print("   ");
@@ -904,7 +916,7 @@ void renderScreen(const char* toastMsg) {
 
   if (currentScreen == SCREEN_PLAYER) {
     display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
+    display.setTextColor(DISPLAY_WHITE);
     display.setTextSize(1);
 
     if (stations.empty()) {
@@ -958,8 +970,8 @@ void renderScreen(const char* toastMsg) {
     display.print("VOL:");
     display.print(currentVolume);
     int barWidth = map(currentVolume, 0, MAX_VOL, 0, 76);
-    display.drawRect(48, 52, 78, 8, SSD1306_WHITE);
-    display.fillRect(49, 53, barWidth, 6, SSD1306_WHITE);
+    display.drawRect(48, 52, 78, 8, DISPLAY_WHITE);
+    display.fillRect(49, 53, barWidth, 6, DISPLAY_WHITE);
     display.display();
     return;
   }
@@ -2096,7 +2108,7 @@ void setupWebServer() {
           digitalWrite(AMP_SD, LOW);
           setOledDimmed(false);
           display.clearDisplay();
-          display.setTextColor(SSD1306_WHITE);
+          display.setTextColor(DISPLAY_WHITE);
           display.setTextSize(1);
           display.setCursor(12, 26);
           display.println("OTA UPDATING...");
@@ -2293,7 +2305,11 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(ENC_DT),  readEncoderISR, CHANGE);
 
   Wire.begin(I2C_SDA, I2C_SCL);
+#if DISPLAY_TYPE == DISPLAY_TYPE_SH1106
+  display.begin(OLED_ADDR, true);
+#else
   display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+#endif
   display.clearDisplay();
   display.display();
 
@@ -2421,7 +2437,7 @@ void loop() {
           setOledDimmed(false);
           int secsLeft = max(1, (int)((RESET_HOLD_MS - held + 999) / 1000));
           display.clearDisplay();
-          display.setTextColor(SSD1306_WHITE);
+          display.setTextColor(DISPLAY_WHITE);
           display.setTextSize(1);
           display.setCursor(10, 26);
           display.print("Hard Reset in ");
