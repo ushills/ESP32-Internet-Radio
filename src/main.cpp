@@ -2019,9 +2019,32 @@ void setupWebServer() {
         name.trim();
         url.trim();
         if (name.length() > 0 && isCompatibleStreamUrl(url)) {
-          bool fav  = obj["f"] | obj["isFavorite"] | true;
-          bool cust = obj["c"] | obj["isCustom"]   | true;
-          restored.push_back({ name, url, fav, cust });
+          bool fav = false;
+          if (obj["f"].is<bool>()) {
+            fav = obj["f"].as<bool>();
+          } else if (obj["isFavorite"].is<bool>()) {
+            fav = obj["isFavorite"].as<bool>();
+          }
+
+          bool cust = false;
+          if (obj["c"].is<bool>()) {
+            cust = obj["c"].as<bool>();
+          } else if (obj["isCustom"].is<bool>()) {
+            cust = obj["isCustom"].as<bool>();
+          }
+
+          bool duplicate = false;
+          for (Station& existing : restored) {
+            if (existing.url == url) {
+              existing.isFavorite = existing.isFavorite || fav;
+              existing.isCustom = existing.isCustom || cust;
+              duplicate = true;
+              break;
+            }
+          }
+          if (!duplicate) {
+            restored.push_back({ name, url, fav, cust });
+          }
         }
       }
       if (restored.empty()) {
