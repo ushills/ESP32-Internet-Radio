@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "config.h"
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -18,26 +19,6 @@
 #include "Audio.h"
 #include <time.h>
 #include <vector>
-
-// ==========================================
-// 1. Hardware Pin Definitions
-// ==========================================
-#define I2C_SDA       8
-#define I2C_SCL       9
-#define SCREEN_WIDTH  128
-#define SCREEN_HEIGHT 64
-#define OLED_RESET    -1
-#define OLED_ADDR     0x3C
-
-#define I2S_DOUT      4
-#define I2S_BCLK      5
-#define I2S_LRC       6
-#define AMP_SD        7   // Via 100k series + 20k to GND (~0.55V = (L+R)/2 mono mix)
-#define AMP_GAIN      13  // Direct to MAX98357A GAIN + 10k to GND (HIGH/3.3V = 6dB, Hi-Z/0.21V = 9dB)
-
-#define ENC_CLK       10
-#define ENC_DT        11
-#define ENC_SW        12
 
 // ==========================================
 // 2. PSRAM Allocator for Large JSON Payloads
@@ -80,10 +61,6 @@ struct StreamCheckResult {
 };
 
 std::vector<Station> stations;
-const char* STATIONS_FILE   = "/stations.json";
-const char* DEFAULT_API_URL = "https://de1.api.radio-browser.info/json/stations/search?limit=160&order=clickcount&reverse=true&hidebroken=true";
-const char* DEFAULT_TZ      = "GMT0BST,M3.5.0/1,M10.5.0";
-
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 Audio audio;
 Preferences prefs;
@@ -91,8 +68,6 @@ WebServer server(80);
 DNSServer dnsServer;
 
 // RAM-only volatile playback state (persists across Standby, safe default on cold boot)
-const int DEFAULT_BOOT_VOL = 6;
-const int MAX_VOL          = 21;     // Full 0-21 range unlocked at 6dB / 9dB hardware gain
 int currentIndex           = 0;
 int currentVolume          = DEFAULT_BOOT_VOL;
 int pendingTuneIdx         = -1;     // Deferred station index so HTTP handlers never block on I2S
@@ -110,9 +85,6 @@ String apiUrlStr    = DEFAULT_API_URL;
 String timezoneStr  = DEFAULT_TZ;
 
 // Dynamic Heap Watchdog Thresholds & Telemetry
-const uint32_t HEAP_WARN_BYTES      = 35840; // 35 KB minimum free SRAM
-const uint32_t MAX_ALLOC_WARN_BYTES = 20480; // 20 KB minimum contiguous block
-const uint32_t TLS_MIN_BLOCK_BYTES  = 28672; // 28 KB contiguous SRAM needed for mbedTLS
 uint32_t memAutoReclaimCount        = 0;
 
 // Stream Watchdog, Progressive Backoff & Dead-Stream Protection
@@ -122,20 +94,13 @@ unsigned long reconnectAtTime    = 0;
 int reconnectAttempts            = 0;
 bool streamDead                  = false;
 
-const unsigned long CONNECT_TIMEOUT_MS = 10000; // 10s before marking stream offline
-const unsigned long DROP_DETECT_MS     = 8000;  // 8s stall triggers auto-reconnect
-const int MAX_RECONNECT_ATTEMPTS       = 5;
-const unsigned long BACKOFF_DELAYS_MS[MAX_RECONNECT_ATTEMPTS] = { 1500, 3000, 6000, 10000, 15000 };
-
 // OLED Auto-Dimmer & Scrolling Marquee State
 unsigned long lastUiActivityTime = 0;
 bool oledIsDimmed                = false;
-const unsigned long OLED_DIM_MS  = 30000; // Dim OLED after 30s inactivity
 
 String lastMarqueeSource         = "";
 int marqueeOffset                = 0;
 unsigned long lastMarqueeStepMs  = 0;
-const unsigned long MARQUEE_STEP_MS = 220; // Scroll speed (ms per character)
 
 // UI Menu State Machine
 enum UiScreen {
@@ -151,14 +116,7 @@ std::vector<int> filteredIndices;
 
 // 5-Second Auto-Select Timer for Favorites List
 unsigned long favMenuLastActivity = 0;
-const unsigned long FAV_AUTO_SELECT_MS = 5000;
-
 // Multi-Stage Button Timing & Debounce Constants
-const unsigned long BTN_DEBOUNCE_MS = 35;     // 35ms edge debounce for KY-040 switch
-const unsigned long FAV_HOLD_MS     = 1000;   // 1.0s: Save/Remove Favorite (or Exit Menu)
-const unsigned long STANDBY_HOLD_MS = 3000;   // 3.0s: Turn Radio Off (Standby)
-const unsigned long RESET_HOLD_MS   = 10000;  // 10.0s: Full Factory Hard Reset
-
 bool btnIsPressed             = false;
 bool turnedWhilePressed       = false;
 bool mutedForHold             = false;
@@ -198,8 +156,6 @@ void IRAM_ATTR readEncoderISR() {
     }
   }
 }
-
-const unsigned long REFRESH_INTERVAL_SEC = 86400UL;
 
 // Forward Declarations
 void saveStationsToFS();
@@ -862,7 +818,6 @@ void drawScrollableList(const char* title, const std::vector<String>& items, int
     return;
   }
 
-  const int VISIBLE_ROWS = 5;
   int startIdx = max(0, cursor - VISIBLE_ROWS + 1);
   if (cursor < startIdx) startIdx = cursor;
 
