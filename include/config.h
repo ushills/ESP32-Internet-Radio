@@ -13,6 +13,16 @@
 #error "DISPLAY_TYPE must be DISPLAY_TYPE_SSD1306 or DISPLAY_TYPE_SH1106"
 #endif
 
+#define AUDIO_OUTPUT_MAX98357A 0
+#define AUDIO_OUTPUT_PCM5102A  1
+#ifndef AUDIO_OUTPUT_TYPE
+#define AUDIO_OUTPUT_TYPE AUDIO_OUTPUT_PCM5102A
+#endif
+
+#if AUDIO_OUTPUT_TYPE != AUDIO_OUTPUT_MAX98357A && AUDIO_OUTPUT_TYPE != AUDIO_OUTPUT_PCM5102A
+#error "AUDIO_OUTPUT_TYPE must be AUDIO_OUTPUT_MAX98357A or AUDIO_OUTPUT_PCM5102A"
+#endif
+
 #define DISPLAY_WHITE 1
 #define DISPLAY_BLACK 0
 
@@ -26,7 +36,7 @@
 #define I2S_DOUT      4
 #define I2S_BCLK      5
 #define I2S_LRC       6
-#define AMP_SD        7   // Via 100k series + 20k to GND (~0.55V = (L+R)/2 mono mix)
+#define AUDIO_MUTE    7   // MAX98357A SD / PCM5102A XSMT: LOW=mute, HIGH=enabled
 #define AMP_GAIN      13  // Direct to MAX98357A GAIN + 10k to GND (HIGH/3.3V = 6dB, Hi-Z/0.21V = 9dB)
 
 #define ENC_CLK       10
@@ -38,7 +48,7 @@ const char* const STATIONS_FILE   = "/stations.json";
 const char* const DEFAULT_API_URL = "https://de1.api.radio-browser.info/json/stations/search?limit=160&bitrateMin=128&order=votes&reverse=true&hidebroken=true";
 const char* const DEFAULT_TZ      = "GMT0BST,M3.5.0/1,M10.5.0";
 const int DEFAULT_BOOT_VOL        = 6;
-const int MAX_VOL                 = 21; // Full 0-21 range unlocked at 6dB / 9dB hardware gain
+const int MAX_VOL                 = 21;
 const unsigned long REFRESH_INTERVAL_SEC = 86400UL;
 
 // Memory thresholds

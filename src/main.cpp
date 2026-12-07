@@ -84,7 +84,7 @@ int pendingTuneIdx         = -1;     // Deferred station index so HTTP handlers 
 bool apSetupMode   = false;
 bool isStandby     = true;   // Start in Standby on power-up
 bool standbyClock  = true;   // Show dimmed clock in Standby (toggleable)
-int gainMode       = 0;      // 0 = 6dB (OUTPUT HIGH @ 3.3V), 1 = 9dB (INPUT / 10k pull-down @ ~0.21V)
+int gainMode       = 0;      // MAX98357A hardware gain mode; unused with PCM5102A
 bool isLive        = false;
 String currentTrack = "";
 String ipAddressStr = "";
@@ -448,11 +448,17 @@ void wakeOledDisplay() {
 }
 
 const char* getGainLabel(int mode) {
+#if AUDIO_OUTPUT_TYPE == AUDIO_OUTPUT_MAX98357A
   return (mode == 0) ? "6dB" : "9dB";
+#else
+  (void)mode;
+  return "N/A";
+#endif
 }
 
 // Requires external 10k resistor between MAX98357A GAIN and GND
 void applyHardwareGain(int mode) {
+#if AUDIO_OUTPUT_TYPE == AUDIO_OUTPUT_MAX98357A
   gainMode = constrain(mode, 0, 1);
   if (gainMode == 0) {
     // 6dB (Default, quieter): Drive HIGH (3.3V)
@@ -462,6 +468,10 @@ void applyHardwareGain(int mode) {
     // 9dB (Boost, louder): Hi-Z input allows external 10k pull-down to GND (~0.21V)
     pinMode(AMP_GAIN, INPUT);
   }
+#else
+  (void)mode;
+  gainMode = 0;
+#endif
 }
 
 void renderStandbyClock() {
@@ -511,7 +521,7 @@ void enterStandby() {
   reconnectAtTime = 0;
 
   audio.stopSong();
-  digitalWrite(AMP_SD, LOW);
+  digitalWrite(AUDIO_MUTE, LOW);
   optimizeMemory(true);
 
   setOledDimmed(false);
@@ -540,7 +550,7 @@ void wakeFromStandby() {
   wakeOledDisplay();
   applyHardwareGain(gainMode);
   audio.setVolume(currentVolume);
-  digitalWrite(AMP_SD, HIGH);
+  digitalWrite(AUDIO_MUTE, HIGH);
   delay(25);
   tuneToStation(currentIndex, false);
 }
@@ -557,7 +567,7 @@ void performHardReset() {
   display.display();
 
   audio.stopSong();
-  digitalWrite(AMP_SD, LOW);
+  digitalWrite(AUDIO_MUTE, LOW);
 
   prefs.begin("wifi", false);  prefs.clear(); prefs.end();
   prefs.begin("radio", false); prefs.clear(); prefs.end();
@@ -1006,7 +1016,7 @@ void renderScreen(const char* toastMsg) {
   else if (currentScreen == SCREEN_SETUP_MENU) {
     std::vector<String> setupItems = {
       "< Back",
-      String("Amp Gain: ") + getGainLabel(gainMode),
+      String(AUDIO_OUTPUT_TYPE == AUDIO_OUTPUT_MAX98357A ? "Amp Gain: " : "Hardware Gain: ") + getGainLabel(gainMode),
       String("Off Clock: ") + (standbyClock ? "ON" : "OFF"),
       "Refresh Top 100",
       "Reset WiFi",
@@ -1227,8 +1237,10 @@ async function pollStatus() {
     if (!res.ok) return;
     const st = await res.json();
     document.getElementById('volVal').textContent = st.vol;
-    document.getElementById('gainVal').textContent = st.gain;
-    document.getElementById('gainBtn').textContent = 'Gain: ' + st.gain;
+    const gainVal = document.getElementById('gainVal');
+    if (gainVal) gainVal.textContent = st.gain;
+    const gainBtn = document.getElementById('gainBtn');
+    if (gainBtn) gainBtn.textContent = 'Gain: ' + st.gain;
     document.getElementById('clkBtn').textContent = 'Standby Clock: ' + (st.clock ? 'ON' : 'OFF');
     document.getElementById('pwrBtn').textContent = st.standby ? 'Turn Radio On' : 'Turn Radio Off';
 
@@ -1691,7 +1703,11 @@ void handleAdminPage() {
   body += (isStandby ? "STANDBY (OFF)" : (stations.empty() ? "Idle" : htmlEscape(stations[currentIndex].name)));
   if (!isStandby && streamDead) body += F(" <span style='color:#ef4444'>(Offline)</span>");
   body += "</span> &nbsp;|&nbsp; <b>Vol:</b> <span id='volVal'>" + String(currentVolume) + "</span>/" + String(MAX_VOL);
+#if AUDIO_OUTPUT_TYPE == AUDIO_OUTPUT_MAX98357A
   body += " &nbsp;|&nbsp; <b>Gain:</b> <span id='gainVal'>" + String(getGainLabel(gainMode)) + "</span>";
+#else
+  body += F(" &nbsp;|&nbsp; <b>Hardware gain:</b> N/A");
+#endif
   body += F("</div><div class=\"track-line\" id=\"trackLine\">");
   if (!isStandby && currentTrack.length() > 0) {
     body += "&#9835; " + htmlEscape(currentTrack);
@@ -1699,9 +1715,13 @@ void handleAdminPage() {
   body += F("</div><div style=\"margin-top:8px\"><button id=\"pwrBtn\" class=\"btn btn-blue\" onclick=\"apiAction('/api/power')\">");
   body += (isStandby ? "Turn Radio On" : "Turn Radio Off");
   body += F("</button> <button class=\"btn btn-gray btn-vol\" onclick=\"changeVol(-1)\">Vol &minus;</button>"
-            " <button class=\"btn btn-gray btn-vol\" onclick=\"changeVol(1)\">Vol +</button>"
-            " <button id=\"gainBtn\" class=\"btn btn-gray\" onclick=\"apiAction('/api/gain')\">Gain: ");
+            " <button class=\"btn btn-gray btn-vol\" onclick=\"changeVol(1)\">Vol +</button>");
+#if AUDIO_OUTPUT_TYPE == AUDIO_OUTPUT_MAX98357A
+  body += F(" <button id=\"gainBtn\" class=\"btn btn-gray\" onclick=\"apiAction('/api/gain')\">Gain: ");
   body += String(getGainLabel(gainMode)) + F("</button> <button id=\"clkBtn\" class=\"btn btn-gray\" onclick=\"apiAction('/api/clock')\">Standby Clock: ");
+#else
+  body += F(" <button id=\"clkBtn\" class=\"btn btn-gray\" onclick=\"apiAction('/api/clock')\">Standby Clock: ");
+#endif
   body += String(standbyClock ? "ON" : "OFF") + F("</button> <a class=\"btn btn-gray\" href=\"/refresh\">Refresh Top 100</a></div></div>");
 
   body += F("<div class=\"card\"><h3 id=\"listHeader\">Channels</h3>"
@@ -1821,6 +1841,7 @@ void setupWebServer() {
       server.send(200, "application/json", "{\"ok\":true}");
     });
 
+#if AUDIO_OUTPUT_TYPE == AUDIO_OUTPUT_MAX98357A
     server.on("/api/gain", []() {
       applyHardwareGain((gainMode + 1) % 2);
       prefs.begin("radio", false);
@@ -1832,6 +1853,7 @@ void setupWebServer() {
       }
       server.send(200, "application/json", "{\"ok\":true}");
     });
+#endif
 
     server.on("/api/clock", []() {
       standbyClock = !standbyClock;
@@ -1919,7 +1941,7 @@ void setupWebServer() {
       // Pause active stream briefly during validation probe to free bandwidth & heap
       bool wasActive = (!isStandby && isLive);
       if (wasActive) {
-        digitalWrite(AMP_SD, LOW);
+        digitalWrite(AUDIO_MUTE, LOW);
         audio.stopSong();
       }
 
@@ -1927,7 +1949,7 @@ void setupWebServer() {
 
       if (!check.ok) {
         if (wasActive) {
-          digitalWrite(AMP_SD, HIGH);
+          digitalWrite(AUDIO_MUTE, HIGH);
           pendingTuneIdx = currentIndex;
         }
         JsonDocument errDoc;
@@ -1961,7 +1983,7 @@ void setupWebServer() {
       if (playNow) {
         pendingTuneIdx = foundIdx;
       } else if (wasActive) {
-        digitalWrite(AMP_SD, HIGH);
+        digitalWrite(AUDIO_MUTE, HIGH);
         pendingTuneIdx = currentIndex;
       } else {
         renderScreen();
@@ -2105,7 +2127,7 @@ void setupWebServer() {
         HTTPUpload& upload = server.upload();
         if (upload.status == UPLOAD_FILE_START) {
           audio.stopSong();
-          digitalWrite(AMP_SD, LOW);
+          digitalWrite(AUDIO_MUTE, LOW);
           setOledDimmed(false);
           display.clearDisplay();
           display.setTextColor(DISPLAY_WHITE);
@@ -2152,10 +2174,10 @@ void tuneToStation(int idx, bool isRetry) {
   renderScreen();
 
   // Brief hardware mute during stream teardown to eliminate speaker click/pop
-  digitalWrite(AMP_SD, LOW);
+  digitalWrite(AUDIO_MUTE, LOW);
   audio.stopSong();
   delay(20);
-  digitalWrite(AMP_SD, HIGH);
+  digitalWrite(AUDIO_MUTE, HIGH);
 
   audio.connecttohost(stations[currentIndex].url.c_str());
 }
@@ -2211,10 +2233,12 @@ void handleMenuSelect() {
     if (menuCursor == 0) {
       openFavoritesMenu();
     } else if (menuCursor == 1) {
+#if AUDIO_OUTPUT_TYPE == AUDIO_OUTPUT_MAX98357A
       applyHardwareGain((gainMode + 1) % 2);
       prefs.begin("radio", false);
       prefs.putInt("gain", gainMode);
       prefs.end();
+#endif
       renderScreen();
     } else if (menuCursor == 2) {
       standbyClock = !standbyClock;
@@ -2279,14 +2303,18 @@ void setup() {
   esp_task_wdt_add(NULL);
 
   isStandby = true;
-  pinMode(AMP_SD, OUTPUT);
-  digitalWrite(AMP_SD, LOW);
+  pinMode(AUDIO_MUTE, OUTPUT);
+  digitalWrite(AUDIO_MUTE, LOW);
 
   String defaultHost = getDefaultHostname();
 
   // Read only infrequently changed settings from NVS; volume & channel default safely in RAM
   prefs.begin("radio", true);
+#if AUDIO_OUTPUT_TYPE == AUDIO_OUTPUT_MAX98357A
   gainMode     = constrain(prefs.getInt("gain", 0), 0, 1);
+#else
+  gainMode     = 0;
+#endif
   standbyClock = prefs.getBool("clk", true);
   apiUrlStr    = prefs.getString("apiUrl", DEFAULT_API_URL);
   hostnameStr  = sanitizeHostname(prefs.getString("host", defaultHost));
@@ -2413,7 +2441,7 @@ void loop() {
         isStandby = false;
         applyHardwareGain(gainMode);
         audio.setVolume(currentVolume);
-        digitalWrite(AMP_SD, HIGH);
+        digitalWrite(AUDIO_MUTE, HIGH);
         delay(25);
       }
       currentScreen = SCREEN_PLAYER;
@@ -2589,14 +2617,14 @@ void loop() {
         performHardReset();
       } else if (held >= STANDBY_HOLD_MS) {
         if (!mutedForHold) {
-          digitalWrite(AMP_SD, LOW);
+          digitalWrite(AUDIO_MUTE, LOW);
           mutedForHold = true;
         }
         holdStage = 2;
         drawHoldOverlay(held);
       } else if (held >= FAV_HOLD_MS) {
         if (!mutedForHold) {
-          digitalWrite(AMP_SD, LOW);
+          digitalWrite(AUDIO_MUTE, LOW);
           mutedForHold = true;
         }
         holdStage = 1;
@@ -2610,7 +2638,7 @@ void loop() {
       turnedWhilePressed = false;
       holdStage = 0;
       if (mutedForHold) {
-        digitalWrite(AMP_SD, HIGH);
+        digitalWrite(AUDIO_MUTE, HIGH);
         mutedForHold = false;
       }
     } else if (holdStage == 2) {
@@ -2626,12 +2654,12 @@ void loop() {
         renderScreen();
       }
       if (mutedForHold) {
-        digitalWrite(AMP_SD, HIGH);
+        digitalWrite(AUDIO_MUTE, HIGH);
         mutedForHold = false;
       }
     } else {
       if (mutedForHold) {
-        digitalWrite(AMP_SD, HIGH);
+        digitalWrite(AUDIO_MUTE, HIGH);
         mutedForHold = false;
       }
       if (currentScreen == SCREEN_PLAYER) {

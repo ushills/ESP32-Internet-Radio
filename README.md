@@ -1,6 +1,6 @@
 # ESP32-S3 Internet Radio
 
-A compact, low-flash-wear Wi-Fi Internet Radio built on the **ESP32-S3** featuring an I2S Class-D mono amplifier, a 128×64 I2C OLED display, a single rotary encoder with multi-stage press-and-hold controls, and a responsive browser-based Web UI with live Radio-Browser directory search, `.m3u`/`.pls` resolution, and OTA firmware updates.
+A compact, low-flash-wear Wi-Fi Internet Radio built on the **ESP32-S3** featuring I2S audio output (PCM5102A line-out by default, with an optional MAX98357A Class-D mono amplifier), a 128×64 I2C OLED display, a single rotary encoder with multi-stage press-and-hold controls, and a responsive browser-based Web UI with live Radio-Browser directory search, `.m3u`/`.pls` resolution, and OTA firmware updates.
 
 ---
 
@@ -13,9 +13,10 @@ A compact, low-flash-wear Wi-Fi Internet Radio built on the **ESP32-S3** featuri
   * **Hold 1.0s – 2.9s:** Save or remove the active station from Favorites (or exit the current menu).
   * **Hold 3.0s – 9.9s:** Turn radio off into dimmed **Standby Clock** mode (burn-in protected with pixel-shifting clock & 30s auto-dim).
   * **Hold 10.0s+:** Full **Factory Hard Reset** (clears Wi-Fi, NVS settings, and saved stations, then boots into Captive Portal setup mode).
-* **Minimal Flash Wear:** Volume and active channel index live strictly in RAM across Standby cycles and reset to a safe boot volume (`6/21`) on cold power-up. Only infrequent settings (Favorites, Channels, API URL, Timezone, Gain, Hostname, Wi-Fi) are written to NVS / LittleFS.
+* **Minimal Flash Wear:** Volume and active channel index live strictly in RAM across Standby cycles and reset to a safe boot volume (`6/21`) on cold power-up. Only infrequent settings (Favorites, Channels, API URL, Timezone, MAX98357A gain when selected, Hostname, Wi-Fi) are written to NVS / LittleFS.
 * **Resilient Audio Streaming:** Supports MP3, AAC, OGG/Vorbis, Opus, FLAC, and WAV streams with progressive reconnect backoff (`1.5s → 3s → 6s → 10s → 15s`), `.m3u`/`.pls` playlist extraction, and pop-free hardware muting on channel changes.
-* **Zero-Reload AJAX Web Dashboard:** Accessible via `http://<hostname>.local` or IP address to manage favorites, search global verified streams, adjust gain/timezone, back up/restore `stations.json`, monitor SRAM/PSRAM/LittleFS health, and flash OTA updates.
+* **Selectable Audio and Display Hardware:** Choose PCM5102A or MAX98357A audio output and SSD1306 or SH1106 OLED in `include/config.h`. Pin 7 mutes either audio device; hardware gain controls are available only for MAX98357A.
+* **Zero-Reload AJAX Web Dashboard:** Accessible via `http://<hostname>.local` or IP address to manage favorites, search global verified streams, adjust MAX98357A gain (when selected) and timezone, back up/restore `stations.json`, monitor SRAM/PSRAM/LittleFS health, and flash OTA updates.
 
 ---
 
@@ -24,12 +25,23 @@ A compact, low-flash-wear Wi-Fi Internet Radio built on the **ESP32-S3** featuri
 | Component | Specification | Notes |
 | :--- | :--- | :--- |
 | **Microcontroller** | ESP32-S3 DevKitC-1 (N8R8 or N16R8 recommended) | PSRAM is automatically utilized for large JSON directory syncs |
-| **Audio Amplifier** | MAX98357A I2S 3W Class-D Mono Amp Breakout | Software-selectable `6dB` / `9dB` hardware gain |
-| **Speaker** | 4 Ω 3 W or 8 Ω 3 W Full-Range Speaker | 4 Ω delivers up to 3.2 W at 5 V |
-| **Display** | 0.96" or 1.3" SSD1306 I2C OLED (`128×64`, `0x3C`) | 4-pin (`VCC`, `GND`, `SCL`, `SDA`) |
+| **Audio Output** | PCM5102A I2S DAC (default) or MAX98357A I2S 3W Class-D Mono Amp | PCM5102A provides line-level output; MAX98357A drives a speaker and supports `6dB` / `9dB` hardware gain |
+| **Speaker** | 4 Ω 3 W or 8 Ω 3 W Full-Range Speaker | Required only for MAX98357A; PCM5102A is line-out |
+| **Display** | 0.96" or 1.3" SSD1306 or SH1106 I2C OLED (`128×64`, `0x3C`) | 4-pin (`VCC`, `GND`, `SCL`, `SDA`) |
 | **Rotary Encoder** | KY-040 Rotary Encoder Module (or bare EC11) | Quadrature encoder with integrated push-switch (`SW`) |
-| **Resistors (×3)** | `1 × 10 kΩ`, `1 × 20 kΩ`, and `1 × 100 kΩ` (1/4 W) | `10 kΩ` pull-down on `GAIN` (`6dB`/`9dB` mode); `100 kΩ` + `20 kΩ` divider on `SD` (`~0.55 V` `(L+R)/2` mono mix) |
-| **Decoupling Capacitor** | `100 µF` – `470 µF` Electrolytic Capacitor (`≥ 10 V`) | Placed across `5V` and `GND` near the MAX98357A to prevent brownouts on bass peaks |
+| **Resistors (MAX98357A only)** | `1 × 10 kΩ`, `1 × 20 kΩ`, and `1 × 100 kΩ` (1/4 W) | `10 kΩ` pull-down on `GAIN`; `100 kΩ` + `20 kΩ` divider on `SD` for `(L+R)/2` mono mix |
+| **Decoupling Capacitor (MAX98357A only)** | `100 µF` – `470 µF` Electrolytic Capacitor (`≥ 10 V`) | Place across `5V` and `GND` near the amplifier to reduce brownouts on bass peaks |
+
+### Hardware Selection
+
+Select the display and audio output at compile time in `include/config.h`:
+
+```c
+#define DISPLAY_TYPE DISPLAY_TYPE_SSD1306   // or DISPLAY_TYPE_SH1106
+#define AUDIO_OUTPUT_TYPE AUDIO_OUTPUT_PCM5102A // or AUDIO_OUTPUT_MAX98357A
+```
+
+The defaults are SSD1306 and PCM5102A. Both audio outputs use GPIO 4 (`DOUT`), GPIO 5 (`BCLK`), and GPIO 6 (`LRC`). GPIO 7 is the mute/enable control for either output (`LOW` mutes; `HIGH` enables). GPIO 13 and the gain controls apply only to MAX98357A.
 
 ---
 
@@ -39,17 +51,18 @@ A compact, low-flash-wear Wi-Fi Internet Radio built on the **ESP32-S3** featuri
 
 | Peripheral | Module Pin | ESP32-S3 GPIO | Connection Type | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **SSD1306 OLED** | `VCC` | `3V3` | Power | 3.3 V logic & supply |
+| **SSD1306 / SH1106 OLED** | `VCC` | `3V3` | Power | 3.3 V logic & supply |
 | | `GND` | `GND` | Ground | Common ground |
 | | `SDA` | `GPIO 8` | Direct Wire | I2C Data |
 | | `SCL` | `GPIO 9` | Direct Wire | I2C Clock |
+| **PCM5102A / MAX98357A** | `DIN` | `GPIO 4` | Direct Wire | I2S Serial Data (`I2S_DOUT`) |
+| | `BCK` / `BCLK` | `GPIO 5` | Direct Wire | I2S Bit Clock (`I2S_BCLK`) |
+| | `LCK` / `LRC` | `GPIO 6` | Direct Wire | I2S Left/Right Word Clock (`I2S_LRC`) |
+| **PCM5102A DAC** | `XSMT` | `GPIO 7` | Direct Wire | `LOW` = mute, `HIGH` = enabled; connect DAC line outputs to an amplifier or line input, not directly to a speaker |
 | **MAX98357A Amp** | `VIN` | `5V` (`VBUS`) | Power | Connect to `5V` for full 3 W output (add `100–470 µF` cap to `GND`) |
 | | `GND` | `GND` | Ground | Common ground |
-| | `DIN` | `GPIO 4` | Direct Wire | I2S Serial Data (`I2S_DOUT`) |
-| | `BCLK` | `GPIO 5` | Direct Wire | I2S Bit Clock (`I2S_BCLK`) |
-| | `LRC` | `GPIO 6` | Direct Wire | I2S Left/Right Word Clock (`I2S_LRC`) |
-| | `SD` | `GPIO 7` | **`100 kΩ` + `20 kΩ` Divider** | `100 kΩ` from `GPIO 7` to `SD`, plus `20 kΩ` from `SD` to `GND` (`~0.55 V` = `(L+R)/2` mono mix; `0 V` = Shutdown) |
-| | `GAIN` | `GPIO 13` | **Direct + `10 kΩ` to `GND`** | `GPIO 13` direct to `GAIN`, plus `10 kΩ` from `GAIN` to `GND` (`HIGH` / `3.3 V` = `6dB` default, `Hi-Z` / `~0.21 V` = `9dB` boost) |
+| | `SD` | `GPIO 7` | **`100 kΩ` + `20 kΩ` Divider** | MAX98357A-only divider described below; `0 V` = shutdown |
+| | `GAIN` | `GPIO 13` | **Direct + `10 kΩ` to `GND`** | MAX98357A-only: `HIGH` / `3.3 V` = `6dB`, `Hi-Z` / `~0.21 V` = `9dB` |
 | | `SPK +` / `SPK -` | Speaker `+` / `-` | Direct Wire | Bridge-Tied Load (BTL) output — **never connect either speaker terminal to `GND`** |
 | **KY-040 Encoder** | `+` (`VCC`) | `3V3` | Power | **Must use `3V3` (not `5V`)** to keep `CLK`/`DT` pull-ups at 3.3 V safe levels |
 | | `GND` | `GND` | Ground | Common ground |
@@ -70,6 +83,7 @@ Many ESP32-S3 DevKitC-1 boards include a reverse-protection Schottky diode betwe
 * **Safety Warning:** Because bridging `IN-OUT` bypasses the reverse-current protection diode, **never connect an external 5 V power supply to the `5V` pin at the same time as plugging in a USB-C cable to a PC**.
 
 ### 2. MAX98357A `GAIN` Pin (`6 dB` Default / `9 dB` Boost)
+This section applies only when `AUDIO_OUTPUT_TYPE` is `AUDIO_OUTPUT_MAX98357A`. The PCM5102A line-out does not use GPIO 13 or hardware gain.
 Compact purple MAX98357A breakout clones leave the onboard `GAIN` bias pads unpopulated, so `GAIN` floats unless controlled externally:
 * **Wiring:** Connect **`GPIO 13`** directly to **`GAIN`**, and connect a **`10 kΩ` resistor** between **`GAIN`** and **`GND`**.
 * **How it works:**
@@ -77,6 +91,7 @@ Compact purple MAX98357A breakout clones leave the onboard `GAIN` bias pads unpo
   * **9 dB (Boost):** Firmware sets `GPIO 13` to `INPUT` (High-Z), letting the `10 kΩ` pull-down hold `GAIN` at `~0.21 V` for the louder **9 dB** (+3 dB boost) mode.
 
 ### 3. MAX98357A `SD` Pin (`100 kΩ` / `20 kΩ` Voltage Divider for `(L+R)/2` Mono Mix)
+This divider is only for MAX98357A. For PCM5102A, connect `XSMT` directly to GPIO 7 for mute control and omit the MAX98357A `SD` divider and `GAIN` wiring.
 The MAX98357A `SD` pin selects both shutdown state and audio channel mixing based on pin voltage:
 * `< 0.16 V`: Amplifier shut down (`< 1 µA`)
 * `0.16 V – 0.77 V`: **`(Left + Right) / 2` stereo-average mono output**
@@ -91,7 +106,7 @@ Because purple MAX98357A clone boards omit the onboard `100 kΩ` pull-down resis
 * Connect the KY-040 `+` pin strictly to **`3V3`**, **never `5V`**. The KY-040 PCB includes onboard `10 kΩ` pull-up resistors to `+` on `CLK` and `DT`; powering it from `5V` would pull `GPIO 10` and `GPIO 11` above the ESP32-S3's 3.6 V maximum rating.
 * Most KY-040 boards omit the pull-up resistor on `SW`; the firmware enables `INPUT_PULLUP` on `GPIO 12` automatically.
 
-### 5. Power Supply & Decoupling
+### 5. Power Supply & Decoupling (MAX98357A)
 * Power the MAX98357A `VIN` from the ESP32-S3 **`5V`** pin (rather than `3V3`) so sudden audio transients do not dip the 3.3 V rail and brown out the ESP32-S3 or Wi-Fi radio.
 * Place a **`100 µF` to `470 µF` electrolytic capacitor** directly across `5V` and `GND` close to the amplifier breakout board (`+` stripe to `5V`, `-` stripe to `GND`).
 
