@@ -15,7 +15,7 @@ A compact, low-flash-wear Wi-Fi Internet Radio built on the **ESP32-S3** featuri
   * **Hold 10.0s+:** Full **Factory Hard Reset** (clears Wi-Fi, NVS settings, and saved stations, then boots into Captive Portal setup mode).
 * **Minimal Flash Wear:** Volume and active channel index live strictly in RAM across Standby cycles and reset to a safe boot volume (`6/21`) on cold power-up. Only infrequent settings (Favorites, Channels, API URL, Timezone, MAX98357A gain when selected, Hostname, Wi-Fi) are written to NVS / LittleFS.
 * **Resilient Audio Streaming:** Supports MP3, AAC, OGG/Vorbis, Opus, FLAC, and WAV streams with progressive reconnect backoff (`1.5s → 3s → 6s → 10s → 15s`), `.m3u`/`.pls` playlist extraction, and pop-free hardware muting on channel changes.
-* **Selectable Audio and Display Hardware:** Choose PCM5102A or MAX98357A audio output and SSD1306 or SH1106 OLED in `include/config.h`. Pin 7 mutes either audio device; hardware gain controls are available only for MAX98357A.
+* **Selectable Audio and Display Hardware:** Choose PCM5102A or MAX98357A audio output and SSD1306 or SH1106 OLED in `include/config.h`. Rotate the OLED by 180° from the web portal settings. Pin 7 mutes either audio device; hardware gain controls are available only for MAX98357A.
 * **Zero-Reload AJAX Web Dashboard:** Accessible via `http://<hostname>.local` or IP address to manage favorites, search global verified streams, adjust MAX98357A gain (when selected) and timezone, back up/restore `stations.json`, reset Wi-Fi or perform a confirmed full factory reset, monitor SRAM/PSRAM/LittleFS health, and flash OTA updates.
 
 ---

@@ -89,6 +89,7 @@ int pendingTuneIdx         = -1;     // Deferred station index so HTTP handlers 
 bool apSetupMode   = false;
 bool isStandby     = true;   // Start in Standby on power-up
 bool standbyClock  = true;   // Show dimmed clock in Standby (toggleable)
+bool displayRotated180 = false;
 int gainMode       = 0;      // MAX98357A hardware gain mode; unused with PCM5102A
 bool isLive        = false;
 String currentTrack = "";
@@ -1274,6 +1275,8 @@ async function pollStatus() {
     const gainBtn = document.getElementById('gainBtn');
     if (gainBtn) gainBtn.textContent = 'Gain: ' + st.gain;
     document.getElementById('clkBtn').textContent = 'Standby Clock: ' + (st.clock ? 'ON' : 'OFF');
+    const rotationBtn = document.getElementById('rotationBtn');
+    if (rotationBtn) rotationBtn.textContent = 'Display: ' + (st.rotation180 ? '180°' : '0°');
     document.getElementById('pwrBtn').textContent = st.standby ? 'Turn Radio On' : 'Turn Radio Off';
 
     let statusHtml = esc(st.station);
@@ -1654,6 +1657,7 @@ void handleStatusJson() {
   doc["vol"]     = currentVolume;
   doc["gain"]    = getGainLabel(gainMode);
   doc["clock"]   = standbyClock;
+  doc["rotation180"] = displayRotated180;
   doc["live"]    = isLive;
   doc["dead"]    = streamDead;
 
@@ -1829,6 +1833,11 @@ void handleAdminPage() {
             "<input type=\"file\" name=\"firmware\" accept=\".bin\" required>"
             "<button class=\"btn btn-gray\" style=\"width:100%;margin-top:6px;padding:10px\" type=\"submit\">Upload &amp; Flash firmware.bin</button></form></div>");
 
+  body += F("<div class=\"settings-section\"><h4>Display</h4>"
+            "<button id=\"rotationBtn\" class=\"btn btn-gray\" style=\"width:100%;padding:10px\" onclick=\"apiAction('/api/rotation')\">Display: ");
+  body += displayRotated180 ? F("180°") : F("0°");
+  body += F("</button><div class=\"hint\">Toggle the OLED orientation by 180 degrees.</div></div>");
+
   body += F("<div class=\"settings-section\"><h4>Network</h4>"
             "<a class=\"btn btn-red\" style=\"width:100%;box-sizing:border-box;text-align:center;padding:10px\" href=\"/resetwifi\" onclick=\"return confirm('Clear WiFi and reboot into Setup AP?')\">Reset WiFi</a>"
             "<div class=\"hint\">Clears saved Wi-Fi credentials and reboots into captive setup mode.</div>"
@@ -1872,6 +1881,16 @@ void setupWebServer() {
     server.on("/api/power", []() {
       if (isStandby) wakeFromStandby();
       else enterStandby();
+      server.send(200, "application/json", "{\"ok\":true}");
+    });
+
+    server.on("/api/rotation", []() {
+      displayRotated180 = !displayRotated180;
+      prefs.begin("radio", false);
+      prefs.putBool("rot180", displayRotated180);
+      prefs.end();
+      display.setRotation(displayRotated180 ? 2 : 0);
+      renderScreen();
       server.send(200, "application/json", "{\"ok\":true}");
     });
 
@@ -2417,6 +2436,7 @@ void setup() {
   gainMode     = 0;
 #endif
   standbyClock = prefs.getBool("clk", true);
+  displayRotated180 = prefs.getBool("rot180", false);
   apiUrlStr    = prefs.getString("apiUrl", DEFAULT_API_URL);
   hostnameStr  = sanitizeHostname(prefs.getString("host", defaultHost));
   timezoneStr  = prefs.getString("tz", DEFAULT_TZ);
@@ -2439,6 +2459,7 @@ void setup() {
 #else
   display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
 #endif
+  display.setRotation(displayRotated180 ? 2 : 0);
   display.clearDisplay();
   display.display();
 
