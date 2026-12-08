@@ -34,12 +34,14 @@ A compact, low-flash-wear Wi-Fi Internet Radio built on the **ESP32-S3** featuri
 
 ### Hardware Selection
 
-Select the display and audio output at compile time in `include/config.h`:
+Select the display and audio output with one of the PlatformIO build environments:
 
-```c
-#define DISPLAY_TYPE DISPLAY_TYPE_SSD1306   // or DISPLAY_TYPE_SH1106
-#define AUDIO_OUTPUT_TYPE AUDIO_OUTPUT_PCM5102A // or AUDIO_OUTPUT_MAX98357A
-```
+| PlatformIO environment | Display | Audio output |
+| :--- | :--- | :--- |
+| `esp32-s3-ssd1306-pcm5102a` | SSD1306 | PCM5102A |
+| `esp32-s3-ssd1306-max98357a` | SSD1306 | MAX98357A |
+| `esp32-s3-sh1106-pcm5102a` | SH1106 | PCM5102A |
+| `esp32-s3-sh1106-max98357a` | SH1106 | MAX98357A |
 
 The defaults are SSD1306 and PCM5102A. Both audio outputs use GPIO 4 (`DOUT`), GPIO 5 (`BCLK`), and GPIO 6 (`LRC`). GPIO 7 is the mute/enable control for either output (`LOW` mutes; `HIGH` enables). GPIO 13 and the gain controls apply only to MAX98357A.
 
@@ -119,13 +121,13 @@ This repository includes a pre-configured `platformio.ini` with all required lib
 ### Option A: Initial Flash via USB (PlatformIO)
 1. Clone this repository and open the folder in **VS Code** with the **PlatformIO IDE** extension installed.
 2. *(Important if `5V IN-OUT` is bridged)* Disconnect any external 5 V power supply from the `5V` pin before plugging the ESP32-S3 into your computer via USB-C.
-3. Click **PlatformIO: Build** (`pio run`) to compile the firmware and automatically download dependencies.
-4. Click **PlatformIO: Upload** (`pio run -t upload`) to flash the firmware over USB.
+3. Run `pio run` to build all four hardware variants and automatically download dependencies. To build just one variant, use `pio run -e esp32-s3-sh1106-max98357a` (replace the environment with the desired row in the table above).
+4. Upload a selected variant with `pio run -e esp32-s3-sh1106-max98357a -t upload`.
    * *Tip:* If the board does not enter bootloader mode automatically, hold the **`BOOT`** button on the ESP32-S3, tap **`RST`**, and release **`BOOT`** once upload begins.
 
 ### Option B: Wireless Browser OTA Update
 Once the radio is running on your Wi-Fi network, future updates do not require a USB cable:
-1. Build the firmware binary in PlatformIO (`pio run`), which outputs `.pio/build/<env>/firmware.bin`.
+1. Build the desired variant in PlatformIO (`pio run -e <environment>`). Each environment contains the standard `.pio/build/<environment>/firmware.bin` and a descriptively named copy such as `.pio/build/esp32-s3-sh1106-max98357a/firmware_sh1106_max98357a.bin`.
 2. Open the radio's Web UI (`http://<hostname>.local` or its IP address) and expand **Settings**.
 3. Under **Firmware Update (OTA)**, select `firmware.bin` and click **Upload & Flash firmware.bin**.
 4. The OLED will display `OTA UPDATING...` and reboot automatically once flashing completes (preserving your saved Wi-Fi credentials, favorites, and settings).
