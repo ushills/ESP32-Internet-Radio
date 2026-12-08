@@ -1931,9 +1931,9 @@ void handleAdminPage() {
   lowerHost.toLowerCase();
 
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "text/html", "");
+  server.send(200, "text/html; charset=utf-8", "");
 
-  String head = F("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+  String head = F("<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
                   "<meta name=\"theme-color\" content=\"#121214\">"
                   "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/icon.svg\">"
                   "<link rel=\"apple-touch-icon\" href=\"/icon.svg\"><title>");
@@ -1948,8 +1948,6 @@ void handleAdminPage() {
   body += "</span> &nbsp;|&nbsp; <b>Vol:</b> <span id='volVal'>" + String(currentVolume) + "</span>/" + String(MAX_VOL);
 #if AUDIO_OUTPUT_TYPE == AUDIO_OUTPUT_MAX98357A
   body += " &nbsp;|&nbsp; <b>Gain:</b> <span id='gainVal'>" + String(getGainLabel(gainMode)) + "</span>";
-#else
-  body += F(" &nbsp;|&nbsp; <b>Hardware gain:</b> N/A");
 #endif
   body += F("</div><div class=\"track-line\" id=\"trackLine\">");
   if (!isStandby && currentTrack.length() > 0) {
