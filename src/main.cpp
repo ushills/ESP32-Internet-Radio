@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include "config.h"
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
@@ -8,6 +9,7 @@
 #include <WiFiClientSecure.h>
 #include <Update.h>
 #include <nvs_flash.h>
+#include <esp_system.h>
 #include <esp_ota_ops.h>
 #include <esp_task_wdt.h>
 #include <esp_heap_caps.h>
@@ -683,6 +685,186 @@ unsigned long getCurrentEpoch() {
   return (unsigned long)now;
 }
 
+bool readDnsName(const uint8_t* packet, size_t packetLength, size_t& offset, String& name) {
+  size_t cursor = offset;
+  bool jumped = false;
+  int labelsRead = 0;
+  name = "";
+
+  while (cursor < packetLength && labelsRead < 128) {
+    uint8_t labelLength = packet[cursor];
+    if ((labelLength & 0xC0) == 0xC0) {
+      if (cursor + 1 >= packetLength) return false;
+      size_t pointer = ((labelLength & 0x3F) << 8) | packet[cursor + 1];
+      if (pointer >= packetLength) return false;
+      if (!jumped) offset = cursor + 2;
+      cursor = pointer;
+      jumped = true;
+      labelsRead++;
+      continue;
+    }
+
+    if ((labelLength & 0xC0) != 0) return false;
+    cursor++;
+    if (labelLength == 0) {
+      if (!jumped) offset = cursor;
+      return true;
+    }
+    if (labelLength > 63 || cursor + labelLength > packetLength) return false;
+
+    if (name.length() > 0) name += '.';
+    for (uint8_t i = 0; i < labelLength; i++) {
+      name += static_cast<char>(packet[cursor + i]);
+    }
+    cursor += labelLength;
+    labelsRead++;
+  }
+  return false;
+}
+
+std::vector<String> discoverRadioBrowserServers() {
+  std::vector<String> servers;
+  const char* queryName = "_api._tcp.radio-browser.info";
+  std::vector<uint8_t> query(12, 0);
+  uint16_t queryId = static_cast<uint16_t>(esp_random());
+  query[0] = queryId >> 8;
+  query[1] = queryId & 0xFF;
+  query[2] = 0x01;
+  query[5] = 0x01;
+
+  const char* label = queryName;
+  while (*label) {
+    const char* end = strchr(label, '.');
+    size_t labelLength = end ? static_cast<size_t>(end - label) : strlen(label);
+    if (labelLength == 0 || labelLength > 63) return servers;
+    query.push_back(static_cast<uint8_t>(labelLength));
+    for (size_t i = 0; i < labelLength; i++) query.push_back(label[i]);
+    if (!end) break;
+    label = end + 1;
+  }
+  query.push_back(0);
+  query.push_back(0);
+  query.push_back(33); // SRV
+  query.push_back(0);
+  query.push_back(1);  // IN
+
+  IPAddress dnsServerIp = WiFi.dnsIP(0);
+  WiFiUDP dnsClient;
+  if (!dnsClient.begin(0) || !dnsClient.beginPacket(dnsServerIp, 53) ||
+      dnsClient.write(query.data(), query.size()) != query.size() || !dnsClient.endPacket()) {
+    dnsClient.stop();
+    Serial.println("[API] Could not send Radio Browser SRV DNS query.");
+    return servers;
+  }
+
+  uint8_t response[1536];
+  int responseLength = 0;
+  unsigned long startedAt = millis();
+  while (millis() - startedAt < 2000) {
+    int packetLength = dnsClient.parsePacket();
+    if (packetLength > 0) {
+      responseLength = dnsClient.read(response, min(packetLength, static_cast<int>(sizeof(response))));
+      break;
+    }
+    delay(10);
+    esp_task_wdt_reset();
+  }
+  dnsClient.stop();
+
+  if (responseLength < 12 ||
+      response[0] != query[0] || response[1] != query[1] ||
+      (response[2] & 0x80) == 0 || (response[2] & 0x02) != 0 ||
+      (response[3] & 0x0F) != 0) {
+    Serial.println("[API] Radio Browser SRV DNS query failed or timed out.");
+    return servers;
+  }
+
+  uint16_t questionCount = (response[4] << 8) | response[5];
+  uint16_t answerCount = (response[6] << 8) | response[7];
+  size_t offset = 12;
+
+  for (uint16_t i = 0; i < questionCount; i++) {
+    String questionName;
+    if (!readDnsName(response, responseLength, offset, questionName) || offset + 4 > responseLength) {
+      return servers;
+    }
+    offset += 4;
+  }
+
+  for (uint16_t i = 0; i < answerCount; i++) {
+    String recordName;
+    if (!readDnsName(response, responseLength, offset, recordName) || offset + 10 > responseLength) {
+      return servers;
+    }
+    uint16_t recordType = (response[offset] << 8) | response[offset + 1];
+    uint16_t recordClass = (response[offset + 2] << 8) | response[offset + 3];
+    uint16_t dataLength = (response[offset + 8] << 8) | response[offset + 9];
+    offset += 10;
+    if (offset + dataLength > responseLength) return servers;
+
+    if (recordType == 33 && recordClass == 1 && dataLength >= 7) {
+      size_t targetOffset = offset + 6; // priority, weight, and port precede the target name
+      String target;
+      if (readDnsName(response, responseLength, targetOffset, target) &&
+          targetOffset <= offset + dataLength && target.length() > 0) {
+        String baseUrl = "https://";
+        baseUrl += target;
+        bool duplicate = false;
+        for (const String& existingServer : servers) {
+          if (existingServer == baseUrl) {
+            duplicate = true;
+            break;
+          }
+        }
+        if (!duplicate) servers.push_back(baseUrl);
+      }
+    }
+    offset += dataLength;
+  }
+
+  for (size_t i = servers.size(); i > 1; i--) {
+    size_t j = esp_random() % i;
+    std::swap(servers[i - 1], servers[j]);
+  }
+  Serial.printf("[API] Discovered %u Radio Browser servers.\n", static_cast<unsigned>(servers.size()));
+  return servers;
+}
+
+String radioBrowserUrlForServer(const String& url, const String& serverBaseUrl) {
+  int schemeEnd = url.indexOf("://");
+  if (schemeEnd < 0) return url;
+
+  int authorityStart = schemeEnd + 3;
+  int pathStart = url.indexOf('/', authorityStart);
+  int queryStart = url.indexOf('?', authorityStart);
+  if (pathStart < 0 || (queryStart >= 0 && queryStart < pathStart)) pathStart = queryStart;
+  String authority = pathStart < 0 ? url.substring(authorityStart) : url.substring(authorityStart, pathStart);
+  int portStart = authority.indexOf(':');
+  if (portStart >= 0) authority = authority.substring(0, portStart);
+  if (authority != "radio-browser.info" && !authority.endsWith(".radio-browser.info")) return url;
+
+  String result = url.substring(0, schemeEnd + 3);
+  result += serverBaseUrl.substring(serverBaseUrl.indexOf("://") + 3);
+  if (pathStart >= 0) result += url.substring(pathStart);
+  return result;
+}
+
+bool isRadioBrowserApiUrl(const String& url) {
+  int schemeEnd = url.indexOf("://");
+  if (schemeEnd < 0) return false;
+
+  int authorityStart = schemeEnd + 3;
+  int authorityEnd = url.length();
+  for (char delimiter : {'/', '?', '#'}) {
+    int delimiterIndex = url.indexOf(delimiter, authorityStart);
+    if (delimiterIndex >= 0 && delimiterIndex < authorityEnd) authorityEnd = delimiterIndex;
+  }
+  String authority = url.substring(authorityStart, authorityEnd);
+  int portStart = authority.indexOf(':');
+  if (portStart >= 0) authority = authority.substring(0, portStart);
+  return authority == "radio-browser.info" || authority.endsWith(".radio-browser.info");
+}
+
 void syncTop100IfDue(bool force) {
   unsigned long nowEpoch = getCurrentEpoch();
 
@@ -695,7 +877,22 @@ void syncTop100IfDue(bool force) {
     return;
   }
 
-  bool isHttps = apiUrlStr.startsWith("https://");
+  std::vector<String> apiUrls;
+  if (isRadioBrowserApiUrl(apiUrlStr)) {
+    std::vector<String> servers = discoverRadioBrowserServers();
+    apiUrls.reserve(servers.size());
+    for (const String& serverBaseUrl : servers) {
+      apiUrls.push_back(radioBrowserUrlForServer(apiUrlStr, serverBaseUrl));
+    }
+  } else {
+    apiUrls.push_back(apiUrlStr);
+  }
+  if (apiUrls.empty()) {
+    Serial.println("[API] No Radio Browser servers are available; keeping the current station list.");
+    return;
+  }
+
+  bool isHttps = apiUrls[0].startsWith("https://");
 
   optimizeMemory(true);
   if (isHttps && ESP.getMaxAllocHeap() < TLS_MIN_BLOCK_BYTES) {
@@ -715,26 +912,34 @@ void syncTop100IfDue(bool force) {
 
   esp_task_wdt_reset();
 
-  HTTPClient http;
-  WiFiClientSecure secureClient;
-  secureClient.setInsecure();
+  for (const String& requestUrl : apiUrls) {
+    bool requestHttps = requestUrl.startsWith("https://");
+    HTTPClient http;
+    WiFiClientSecure secureClient;
+    secureClient.setInsecure();
 
-  if (isHttps) {
-    http.begin(secureClient, apiUrlStr);
-  } else {
-    http.begin(apiUrlStr);
-  }
+    bool started = requestHttps
+      ? http.begin(secureClient, requestUrl)
+      : http.begin(requestUrl);
+    if (!started) {
+      Serial.printf("[API] Could not start request for %s; trying next server.\n", requestUrl.c_str());
+      http.end();
+      continue;
+    }
 
-  http.useHTTP10(true);
-  http.setUserAgent("ESP32S3-InternetRadio/5.4");
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setTimeout(12000);
+    http.useHTTP10(true);
+    http.setUserAgent("ESP32S3-InternetRadio/5.4");
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setTimeout(12000);
 
-  int httpCode = http.GET();
-  esp_task_wdt_reset();
-  Serial.printf("[API] GET %s -> HTTP %d\n", apiUrlStr.c_str(), httpCode);
+    int httpCode = http.GET();
+    esp_task_wdt_reset();
+    Serial.printf("[API] GET %s -> HTTP %d\n", requestUrl.c_str(), httpCode);
+    if (httpCode != 200) {
+      http.end();
+      continue;
+    }
 
-  if (httpCode == 200) {
     JsonDocument filter(&psramAllocator);
     filter[0]["name"]         = true;
     filter[0]["url_resolved"] = true;
@@ -746,70 +951,72 @@ void syncTop100IfDue(bool force) {
 
     JsonDocument doc(&psramAllocator);
     DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+    http.end();
     esp_task_wdt_reset();
 
-    if (!err) {
-      std::vector<Station> kept;
-      kept.reserve(115);
-      for (const auto& st : stations) {
-        if (st.isCustom || st.isFavorite) {
-          kept.push_back(st);
-        }
-      }
-
-      int added = 0;
-      for (JsonObject obj : doc.as<JsonArray>()) {
-        if (added >= 100) break;
-
-        int lastCheckOk = obj["lastcheckok"] | 0;
-        int hls         = obj["hls"] | 0;
-        int sslError    = obj["ssl_error"] | 0;
-        String codec    = obj["codec"] | "";
-
-        if (lastCheckOk != 1 || sslError != 0 || hls != 0) continue;
-        if (!isCompatibleCodec(codec)) continue;
-
-        const char* name = obj["name"] | "";
-        const char* url  = obj["url_resolved"] | "";
-        if (strlen(url) == 0) {
-          url = obj["url"] | "";
-        }
-
-        String sUrl = String(url);
-        sUrl.trim();
-        if (!isCompatibleStreamUrl(sUrl)) continue;
-
-        bool exists = false;
-        for (const auto& k : kept) {
-          if (k.url == sUrl) { exists = true; break; }
-        }
-        if (!exists) {
-          String sName = String(name);
-          sName.trim();
-          if (sName.length() == 0) sName = "Station " + String(added + 1);
-          kept.push_back({ sName, sUrl, false, false });
-          added++;
-        }
-      }
-
-      Serial.printf("[API] Synced %d verified compatible channels.\n", added);
-
-      if (added > 0) {
-        stations = std::move(kept);
-        stations.shrink_to_fit();
-        saveStationsToFS();
-        if (nowEpoch > 1700000000UL) {
-          prefs.begin("radio", false);
-          prefs.putULong("lastFetch", nowEpoch);
-          prefs.end();
-        }
-      }
-    } else {
-      Serial.print("[API] JSON parse error: ");
-      Serial.println(err.c_str());
+    if (err || !doc.is<JsonArray>()) {
+      Serial.print("[API] Invalid station response: ");
+      Serial.println(err ? err.c_str() : "expected a JSON array");
+      continue;
     }
+
+    std::vector<Station> kept;
+    kept.reserve(115);
+    for (const auto& st : stations) {
+      if (st.isCustom || st.isFavorite) {
+        kept.push_back(st);
+      }
+    }
+
+    int added = 0;
+    for (JsonObject obj : doc.as<JsonArray>()) {
+      if (added >= 100) break;
+
+      int lastCheckOk = obj["lastcheckok"] | 0;
+      int hls         = obj["hls"] | 0;
+      int sslError    = obj["ssl_error"] | 0;
+      String codec    = obj["codec"] | "";
+
+      if (lastCheckOk != 1 || sslError != 0 || hls != 0) continue;
+      if (!isCompatibleCodec(codec)) continue;
+
+      const char* name = obj["name"] | "";
+      const char* url  = obj["url_resolved"] | "";
+      if (strlen(url) == 0) {
+        url = obj["url"] | "";
+      }
+
+      String sUrl = String(url);
+      sUrl.trim();
+      if (!isCompatibleStreamUrl(sUrl)) continue;
+
+      bool exists = false;
+      for (const auto& k : kept) {
+        if (k.url == sUrl) { exists = true; break; }
+      }
+      if (!exists) {
+        String sName = String(name);
+        sName.trim();
+        if (sName.length() == 0) sName = "Station " + String(added + 1);
+        kept.push_back({ sName, sUrl, false, false });
+        added++;
+      }
+    }
+
+    Serial.printf("[API] Synced %d verified compatible channels.\n", added);
+
+    if (added > 0) {
+      stations = std::move(kept);
+      stations.shrink_to_fit();
+      saveStationsToFS();
+      if (nowEpoch > 1700000000UL) {
+        prefs.begin("radio", false);
+        prefs.putULong("lastFetch", nowEpoch);
+        prefs.end();
+      }
+    }
+    break;
   }
-  http.end();
 }
 
 // ==========================================
@@ -1370,7 +1577,7 @@ function getApiBase() {
     const u = new URL(document.getElementById('apiUrlInput').value.trim());
     return u.origin;
   } catch (e) {
-    return 'https://de1.api.radio-browser.info';
+    return 'https://all.api.radio-browser.info';
   }
 }
 
@@ -1822,11 +2029,11 @@ void handleAdminPage() {
 
   body += F("<div class=\"settings-section\"><h4>Radio Directory API URL</h4><form action=\"/saveapi\" method=\"POST\">"
             "<input name=\"apiurl\" id=\"apiUrlInput\" value=\"");
-  body += htmlEscape(apiUrlStr) + F("\" placeholder=\"https://de1.api.radio-browser.info/json/stations/search?...\" required>"
+  body += htmlEscape(apiUrlStr) + F("\" placeholder=\"https://all.api.radio-browser.info/json/stations/search?...\" required>"
             "<div style=\"display:flex;gap:8px;margin-top:6px\">"
             "<button class=\"btn btn-blue\" style=\"flex:1;padding:10px\" type=\"submit\">Save API &amp; Sync Now</button>"
             "<a class=\"btn btn-gray\" style=\"padding:10px;text-align:center\" href=\"/resetapi\">Reset Default</a>"
-            "</div></form><div class=\"hint\">Automatically filters out dead streams, SSL errors, HLS, and unsupported codecs.</div></div>");
+            "</div></form><div class=\"hint\">The station refresh discovers Radio Browser servers, randomizes their order, and retries on failure. Dead streams, SSL errors, HLS, and unsupported codecs are filtered out.</div></div>");
 
   body += F("<div class=\"settings-section\"><h4>Firmware Update (OTA)</h4>"
             "<form method=\"POST\" action=\"/update\" enctype=\"multipart/form-data\">"

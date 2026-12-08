@@ -45,7 +45,7 @@
 
 // Default station and playback settings
 const char* const STATIONS_FILE   = "/stations.json";
-const char* const DEFAULT_API_URL = "https://de1.api.radio-browser.info/json/stations/search?limit=160&bitrateMin=128&order=votes&reverse=true&hidebroken=true";
+const char* const DEFAULT_API_URL = "https://all.api.radio-browser.info/json/stations/search?limit=160&bitrateMin=128&order=votes&reverse=true&hidebroken=true";
 const char* const DEFAULT_TZ      = "GMT0BST,M3.5.0/1,M10.5.0";
 const int DEFAULT_BOOT_VOL        = 6;
 const int MAX_VOL                 = 21;
