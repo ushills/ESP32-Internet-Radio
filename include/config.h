@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 // Hardware pins and display dimensions
@@ -49,6 +50,9 @@ const char* const DEFAULT_API_URL = "https://all.api.radio-browser.info/json/sta
 const char* const DEFAULT_TZ      = "GMT0BST,M3.5.0/1,M10.5.0";
 const int DEFAULT_BOOT_VOL        = 6;
 const int MAX_VOL                 = 21;
+const size_t MAX_STATIONS         = 200;
+const size_t MAX_STATION_NAME_LENGTH = 48;
+const size_t MAX_RESTORE_JSON_BYTES  = 96 * 1024;
 const unsigned long REFRESH_INTERVAL_SEC = 86400UL;
 
 // Memory thresholds
@@ -57,6 +61,8 @@ const uint32_t MAX_ALLOC_WARN_BYTES = 20480; // 20 KB minimum contiguous block
 const uint32_t TLS_MIN_BLOCK_BYTES  = 28672; // 28 KB contiguous SRAM needed for mbedTLS
 
 // Stream watchdog and reconnect settings
+const uint16_t AUDIO_CONNECT_TIMEOUT_MS     = 5000;
+const uint16_t AUDIO_CONNECT_TIMEOUT_SSL_MS = 8000;
 const unsigned long CONNECT_TIMEOUT_MS = 10000; // 10s before marking stream offline
 const unsigned long DROP_DETECT_MS     = 8000;  // 8s stall triggers auto-reconnect
 const int MAX_RECONNECT_ATTEMPTS       = 5;

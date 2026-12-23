@@ -109,6 +109,10 @@ unsigned long lastStreamDataTime = 0;
 unsigned long reconnectAtTime    = 0;
 int reconnectAttempts            = 0;
 bool streamDead                  = false;
+size_t failedStationCount        = 0;
+bool pendingAdjacentTune         = false;
+unsigned long adjacentTuneQueuedAt = 0;
+const unsigned long ADJACENT_FAILOVER_NOTICE_MS = 1200;
 
 // OLED Auto-Dimmer & Scrolling Marquee State
 unsigned long lastUiActivityTime = 0;
@@ -177,7 +181,8 @@ void IRAM_ATTR readEncoderISR() {
 }
 
 // Forward Declarations
-void saveStationsToFS();
+bool saveStationsToFS();
+bool saveStationsToFS(const std::vector<Station>& entries);
 void loadStationsFromFS();
 void syncTop100IfDue(bool force = false);
 void tuneToStation(int idx, bool isRetry = false);
@@ -195,6 +200,48 @@ void wakeOledDisplay();
 void optimizeMemory(bool aggressive = false);
 void checkAndReclaimMemory();
 StreamCheckResult validateAndResolveStream(const String& rawUrl);
+String stationUrlKey(const String& rawUrl);
+void markCurrentStationFailed(const char* reason);
+
+class ScopedPlaybackPause {
+public:
+  ScopedPlaybackPause()
+    : wasPlaying_(!isStandby && !stations.empty()),
+      wasMuted_(digitalRead(AUDIO_MUTE) == LOW) {
+    if (!wasPlaying_) return;
+
+    if (currentIndex >= 0 && currentIndex < static_cast<int>(stations.size())) {
+      savedUrl_ = stations[currentIndex].url;
+    }
+    digitalWrite(AUDIO_MUTE, LOW);
+    audio.stopSong();
+    isLive = false;
+    reconnectAtTime = 0;
+  }
+
+  ~ScopedPlaybackPause() {
+    if (!wasPlaying_ || isStandby || stations.empty()) return;
+
+    int resumeIndex = -1;
+    if (savedUrl_.length() > 0) {
+      const String savedKey = stationUrlKey(savedUrl_);
+      for (size_t i = 0; i < stations.size(); i++) {
+        if (stationUrlKey(stations[i].url) == savedKey) {
+          resumeIndex = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    if (resumeIndex < 0) resumeIndex = 0;
+    tuneToStation(resumeIndex, false);
+    if (wasMuted_) digitalWrite(AUDIO_MUTE, LOW);
+  }
+
+private:
+  bool wasPlaying_;
+  bool wasMuted_;
+  String savedUrl_;
+};
 
 // ==========================================
 // 4. Stream Compatibility, Live URL Validator & Memory Helpers
@@ -241,10 +288,8 @@ bool isCompatibleCodec(const String& rawCodec) {
   return (
     c.indexOf("MP3") >= 0 ||
     c.indexOf("AAC") >= 0 ||
-    c.indexOf("OGG") >= 0 ||
-    c.indexOf("VORBIS") >= 0 ||
-    c.indexOf("OPUS") >= 0 ||
-    c.indexOf("FLAC") >= 0 ||
+    c.indexOf("M4A") >= 0 ||
+    (c.indexOf("FLAC") >= 0 && psramFound()) ||
     c.indexOf("WAV") >= 0
   );
 }
@@ -256,12 +301,98 @@ bool isCompatibleStreamUrl(const String& url) {
 
   String lower = url;
   lower.toLowerCase();
-  int qPos = lower.indexOf('?');
-  if (qPos >= 0) lower = lower.substring(0, qPos);
+  int suffixPos = lower.indexOf('?');
+  int fragmentPos = lower.indexOf('#');
+  if (fragmentPos >= 0 && (suffixPos < 0 || fragmentPos < suffixPos)) suffixPos = fragmentPos;
+  if (suffixPos >= 0) lower = lower.substring(0, suffixPos);
 
-  if (lower.endsWith(".m3u8") || lower.endsWith(".pls") || lower.endsWith(".asx") || lower.endsWith(".wma")) {
+  if (lower.endsWith(".m3u8") || lower.endsWith(".pls") || lower.endsWith(".asx") ||
+      lower.endsWith(".wma") || lower.endsWith(".ogg") || lower.endsWith(".opus") ||
+      lower.endsWith(".oga") || lower.endsWith(".vorbis") ||
+      (lower.endsWith(".flac") && !psramFound())) {
     return false;
   }
+  return true;
+}
+
+String stationUrlKey(const String& rawUrl) {
+  String url = rawUrl;
+  url.trim();
+
+  int fragmentStart = url.indexOf('#');
+  if (fragmentStart >= 0) url.remove(fragmentStart);
+
+  int schemeEnd = url.indexOf("://");
+  if (schemeEnd < 0) {
+    url.toLowerCase();
+    return url;
+  }
+
+  String scheme = url.substring(0, schemeEnd);
+  scheme.toLowerCase();
+  const size_t authorityStart = schemeEnd + 3;
+  size_t authorityEnd = url.length();
+  for (char delimiter : {'/', '?', '#'}) {
+    int delimiterIndex = url.indexOf(delimiter, authorityStart);
+    if (delimiterIndex >= 0 && static_cast<size_t>(delimiterIndex) < authorityEnd) {
+      authorityEnd = delimiterIndex;
+    }
+  }
+
+  String authority = url.substring(authorityStart, authorityEnd);
+  String userInfo;
+  int userInfoEnd = authority.lastIndexOf('@');
+  if (userInfoEnd >= 0) {
+    userInfo = authority.substring(0, userInfoEnd + 1);
+    authority.remove(0, userInfoEnd + 1);
+  }
+
+  String host;
+  String port;
+  if (authority.startsWith("[")) {
+    int bracketEnd = authority.indexOf(']');
+    if (bracketEnd >= 0) {
+      host = authority.substring(0, bracketEnd + 1);
+      port = authority.substring(bracketEnd + 1);
+    } else {
+      host = authority;
+    }
+  } else {
+    int colon = authority.lastIndexOf(':');
+    if (colon >= 0 && authority.indexOf(':') == colon) {
+      host = authority.substring(0, colon);
+      port = authority.substring(colon);
+    } else {
+      host = authority;
+    }
+  }
+  host.toLowerCase();
+
+  if ((scheme == "http" && port == ":80") ||
+      (scheme == "https" && port == ":443")) {
+    port = "";
+  }
+
+  String remainder = url.substring(authorityEnd);
+  if (remainder.length() == 0 || remainder[0] == '?') {
+    remainder = "/" + remainder;
+  }
+
+  return scheme + "://" + userInfo + host + port + remainder;
+}
+
+bool appendOrMergeStation(std::vector<Station>& list, const Station& incoming) {
+  const String incomingKey = stationUrlKey(incoming.url);
+  for (Station& existing : list) {
+    if (stationUrlKey(existing.url) == incomingKey) {
+      existing.isFavorite = existing.isFavorite || incoming.isFavorite;
+      existing.isCustom = existing.isCustom || incoming.isCustom;
+      return false;
+    }
+  }
+
+  if (list.size() >= MAX_STATIONS) return false;
+  list.push_back(incoming);
   return true;
 }
 
@@ -275,16 +406,23 @@ bool isSupportedAudioMime(const String& rawMime) {
   if (m.indexOf("text/html") >= 0 ||
       m.indexOf("application/json") >= 0 ||
       m.indexOf("application/xml") >= 0 ||
-      m.indexOf("mpegurl") >= 0) {
+      m.indexOf("mpegurl") >= 0 ||
+      m.indexOf("ogg") >= 0 ||
+      m.indexOf("opus") >= 0 ||
+      m.indexOf("vorbis") >= 0 ||
+      m.indexOf("wma") >= 0 ||
+      (m.indexOf("flac") >= 0 && !psramFound())) {
     return false;
   }
 
   return (
-    m.startsWith("audio/") ||
-    m.indexOf("ogg") >= 0 ||
-    m.indexOf("opus") >= 0 ||
-    m.indexOf("aac") >= 0 ||
     m.indexOf("mpeg") >= 0 ||
+    m.indexOf("mp3") >= 0 ||
+    m.indexOf("aac") >= 0 ||
+    m.indexOf("mp4") >= 0 ||
+    m.indexOf("m4a") >= 0 ||
+    m.indexOf("wav") >= 0 ||
+    m.indexOf("flac") >= 0 ||
     m.indexOf("octet-stream") >= 0
   );
 }
@@ -610,21 +748,60 @@ void seedDefaultStations() {
   stations.push_back({ "Paradise Main",  "http://stream.radioparadise.com/aac-128",                true,  true });
 }
 
-void saveStationsToFS() {
-  File f = LittleFS.open(STATIONS_FILE, "w");
-  if (!f) return;
+bool saveStationsToFS(const std::vector<Station>& entries) {
+  const char* tempFile = "/stations.json.tmp";
+  File f = LittleFS.open(tempFile, "w");
+  if (!f) {
+    Serial.println("[FS] Could not open temporary station file for writing.");
+    return false;
+  }
 
   JsonDocument doc(&psramAllocator);
   JsonArray arr = doc.to<JsonArray>();
-  for (const auto& st : stations) {
+  for (const auto& st : entries) {
     JsonObject obj = arr.add<JsonObject>();
     obj["n"] = st.name;
     obj["u"] = st.url;
     obj["f"] = st.isFavorite;
     obj["c"] = st.isCustom;
   }
-  serializeJson(doc, f);
+  if (doc.overflowed()) {
+    Serial.println("[FS] Not enough memory to serialize station data.");
+    f.close();
+    LittleFS.remove(tempFile);
+    return false;
+  }
+
+  size_t expectedBytes = measureJson(doc);
+  size_t writtenBytes = serializeJson(doc, f);
+  f.flush();
   f.close();
+  if (writtenBytes != expectedBytes) {
+    Serial.printf("[FS] Station write incomplete (%u/%u bytes).\n",
+                  static_cast<unsigned>(writtenBytes), static_cast<unsigned>(expectedBytes));
+    LittleFS.remove(tempFile);
+    return false;
+  }
+
+  File check = LittleFS.open(tempFile, "r");
+  bool fileComplete = check && check.size() == expectedBytes;
+  if (check) check.close();
+  if (!fileComplete) {
+    Serial.println("[FS] Temporary station file failed size verification.");
+    LittleFS.remove(tempFile);
+    return false;
+  }
+
+  if (!LittleFS.rename(tempFile, STATIONS_FILE)) {
+    Serial.println("[FS] Could not atomically replace station file.");
+    LittleFS.remove(tempFile);
+    return false;
+  }
+  return true;
+}
+
+bool saveStationsToFS() {
+  return saveStationsToFS(stations);
 }
 
 void loadStationsFromFS() {
@@ -645,27 +822,47 @@ void loadStationsFromFS() {
   DeserializationError err = deserializeJson(doc, f);
   f.close();
 
-  if (err) {
+  if (err || !doc.is<JsonArray>()) {
+    Serial.printf("[FS] Station file is invalid (%s); keeping it for recovery and using defaults in RAM.\n",
+                  err ? err.c_str() : "expected JSON array");
     seedDefaultStations();
-    saveStationsToFS();
     return;
   }
 
   JsonArray arr = doc.as<JsonArray>();
-  stations.reserve(arr.size() + 4);
+  const size_t reserveCount = arr.size() < MAX_STATIONS ? arr.size() : MAX_STATIONS;
+  stations.reserve(reserveCount);
+  bool normalized = false;
+  size_t processed = 0;
   for (JsonObject obj : arr) {
+    if (processed++ >= MAX_STATIONS) {
+      normalized = true;
+      break;
+    }
+
     Station st;
     st.name       = obj["n"] | "Unknown";
     st.url        = obj["u"] | "";
     st.isFavorite = obj["f"] | false;
     st.isCustom   = obj["c"] | false;
+    st.name.trim();
+    if (st.name.length() > MAX_STATION_NAME_LENGTH) {
+      st.name.remove(MAX_STATION_NAME_LENGTH);
+      normalized = true;
+    }
     if (isCompatibleStreamUrl(st.url)) {
-      stations.push_back(st);
+      if (!appendOrMergeStation(stations, st)) normalized = true;
+    } else {
+      normalized = true;
     }
   }
   if (stations.empty()) {
     seedDefaultStations();
-    saveStationsToFS();
+    Serial.println("[FS] No valid stations found; using defaults in RAM.");
+    return;
+  }
+  if (normalized && !saveStationsToFS()) {
+    Serial.println("[FS] Could not persist the normalized station list.");
   }
   stations.shrink_to_fit();
 }
@@ -866,6 +1063,7 @@ bool isRadioBrowserApiUrl(const String& url) {
 }
 
 void syncTop100IfDue(bool force) {
+  ScopedPlaybackPause playbackPause;
   unsigned long nowEpoch = getCurrentEpoch();
 
   prefs.begin("radio", true);
@@ -961,12 +1159,15 @@ void syncTop100IfDue(bool force) {
     }
 
     std::vector<Station> kept;
-    kept.reserve(115);
+    kept.reserve(min(stations.size(), MAX_STATIONS));
+    size_t retainedCandidates = 0;
     for (const auto& st : stations) {
       if (st.isCustom || st.isFavorite) {
-        kept.push_back(st);
+        retainedCandidates++;
+        appendOrMergeStation(kept, st);
       }
     }
+    bool removedDuplicateRecords = kept.size() < retainedCandidates;
 
     int added = 0;
     for (JsonObject obj : doc.as<JsonArray>()) {
@@ -990,25 +1191,25 @@ void syncTop100IfDue(bool force) {
       sUrl.trim();
       if (!isCompatibleStreamUrl(sUrl)) continue;
 
-      bool exists = false;
-      for (const auto& k : kept) {
-        if (k.url == sUrl) { exists = true; break; }
+      String sName = String(name);
+      sName.trim();
+      if (sName.length() == 0) sName = "Station " + String(added + 1);
+      if (sName.length() > MAX_STATION_NAME_LENGTH) {
+        sName.remove(MAX_STATION_NAME_LENGTH);
       }
-      if (!exists) {
-        String sName = String(name);
-        sName.trim();
-        if (sName.length() == 0) sName = "Station " + String(added + 1);
-        kept.push_back({ sName, sUrl, false, false });
-        added++;
-      }
+      if (appendOrMergeStation(kept, { sName, sUrl, false, false })) added++;
     }
 
     Serial.printf("[API] Synced %d verified compatible channels.\n", added);
 
-    if (added > 0) {
+    if (added > 0 || removedDuplicateRecords) {
+      if (!saveStationsToFS(kept)) {
+        Serial.println("[API] Keeping the existing station list because it could not be saved.");
+        if (!isStandby) renderScreen("Station Save Failed");
+        break;
+      }
       stations = std::move(kept);
       stations.shrink_to_fit();
-      saveStationsToFS();
       if (nowEpoch > 1700000000UL) {
         prefs.begin("radio", false);
         prefs.putULong("lastFetch", nowEpoch);
@@ -1312,7 +1513,8 @@ let activeFilter = 'all';
 let searchTimer = null;
 let lastApiQuery = '';
 
-const SUPPORTED_CODECS = ['MP3', 'AAC', 'AAC+', 'OGG', 'VORBIS', 'OPUS', 'FLAC', 'WAV'];
+const SUPPORTED_CODECS = ['MP3', 'AAC', 'AAC+', 'M4A', 'WAV'];
+let flacSupported = false;
 
 function esc(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -1476,6 +1678,7 @@ async function pollStatus() {
     const res = await fetch('/api/status');
     if (!res.ok) return;
     const st = await res.json();
+    flacSupported = st.flacSupported === true;
     document.getElementById('volVal').textContent = st.vol;
     const gainVal = document.getElementById('gainVal');
     if (gainVal) gainVal.textContent = st.gain;
@@ -1551,7 +1754,8 @@ function isStreamCompatible(st) {
 
   const codec = (st.codec || '').toUpperCase().trim();
   if (!codec || codec === 'UNKNOWN') return false;
-  if (!SUPPORTED_CODECS.some(c => codec.includes(c))) return false;
+  if (!(SUPPORTED_CODECS.some(c => codec.includes(c)) ||
+        (flacSupported && codec.includes('FLAC')))) return false;
 
   const url = (st.url_resolved || st.url || '').trim();
   if (!url.startsWith('http://') && !url.startsWith('https://')) return false;
@@ -1786,6 +1990,7 @@ async function loadStations() {
 
 loadStations();
 loadMemory(false);
+pollStatus();
 setInterval(pollStatus, 3000);
 </script></body></html>)rawliteral";
 
@@ -1867,6 +2072,7 @@ void handleStatusJson() {
   doc["rotation180"] = displayRotated180;
   doc["live"]    = isLive;
   doc["dead"]    = streamDead;
+  doc["flacSupported"] = psramFound();
 
   char out[384];
   serializeJson(doc, out, sizeof(out));
@@ -2154,11 +2360,29 @@ void setupWebServer() {
     server.on("/api/del", []() {
       int i = server.arg("i").toInt();
       if (i >= 0 && i < (int)stations.size() && stations.size() > 1) {
+        int previousCurrentIndex = currentIndex;
+        bool deletedPlayingStation = !isStandby && i == currentIndex;
+        Station removed = stations[i];
+        if (deletedPlayingStation) {
+          digitalWrite(AUDIO_MUTE, LOW);
+          audio.stopSong();
+        }
         stations.erase(stations.begin() + i);
+        if (i < previousCurrentIndex) {
+          currentIndex = previousCurrentIndex - 1;
+        } else if (i == previousCurrentIndex) {
+          currentIndex = min(i, static_cast<int>(stations.size()) - 1);
+        }
+        if (!saveStationsToFS()) {
+          stations.insert(stations.begin() + i, std::move(removed));
+          currentIndex = previousCurrentIndex;
+          if (deletedPlayingStation) tuneToStation(currentIndex, false);
+          server.send(500, "application/json", "{\"error\":\"could not save station list\"}");
+          return;
+        }
         stations.shrink_to_fit();
-        if (currentIndex >= (int)stations.size()) currentIndex = 0;
-        saveStationsToFS();
-        renderScreen();
+        if (deletedPlayingStation) tuneToStation(currentIndex, false);
+        else renderScreen();
         server.send(200, "application/json", "{\"ok\":true}");
       } else {
         server.send(400, "application/json", "{\"error\":\"cannot delete\"}");
@@ -2168,8 +2392,13 @@ void setupWebServer() {
     server.on("/api/fav", []() {
       int i = server.arg("i").toInt();
       if (i >= 0 && i < (int)stations.size()) {
+        bool previousFavorite = stations[i].isFavorite;
         stations[i].isFavorite = !stations[i].isFavorite;
-        saveStationsToFS();
+        if (!saveStationsToFS()) {
+          stations[i].isFavorite = previousFavorite;
+          server.send(500, "application/json", "{\"error\":\"could not save favorite\"}");
+          return;
+        }
         if (!isStandby) {
           wakeOledDisplay();
           renderScreen();
@@ -2194,7 +2423,9 @@ void setupWebServer() {
         return;
       }
 
-      if (n.length() > 48) n = n.substring(0, 48);
+      if (n.length() > MAX_STATION_NAME_LENGTH) {
+        n.remove(MAX_STATION_NAME_LENGTH);
+      }
 
       // Pause active stream briefly during validation probe to free bandwidth & heap
       bool wasActive = (!isStandby && isLive);
@@ -2219,24 +2450,52 @@ void setupWebServer() {
       }
 
       String u = check.resolvedUrl;
+      const String newUrlKey = stationUrlKey(u);
       int foundIdx = -1;
       for (size_t i = 0; i < stations.size(); i++) {
-        if (stations[i].url == u) {
+        if (stationUrlKey(stations[i].url) == newUrlKey) {
           foundIdx = (int)i;
           break;
         }
       }
 
+      if (foundIdx < 0 && stations.size() >= MAX_STATIONS) {
+        if (wasActive) {
+          digitalWrite(AUDIO_MUTE, HIGH);
+          pendingTuneIdx = currentIndex;
+        }
+        server.send(400, "application/json", "{\"error\":\"station limit reached\"}");
+        return;
+      }
+
+      const int previousCurrentIndex = currentIndex;
+      Station previousStation;
+      bool inserted = false;
       if (foundIdx < 0) {
         stations.insert(stations.begin(), { n, u, favNow, true });
         foundIdx = 0;
+        inserted = true;
         if (!isStandby && currentIndex >= 0) currentIndex++;
       } else {
+        previousStation = stations[foundIdx];
         stations[foundIdx].name = n;
         if (favNow) stations[foundIdx].isFavorite = true;
       }
 
-      saveStationsToFS();
+      if (!saveStationsToFS()) {
+        if (inserted) {
+          stations.erase(stations.begin());
+        } else {
+          stations[foundIdx] = std::move(previousStation);
+        }
+        currentIndex = previousCurrentIndex;
+        if (wasActive) {
+          digitalWrite(AUDIO_MUTE, HIGH);
+          pendingTuneIdx = currentIndex;
+        }
+        server.send(500, "application/json", "{\"error\":\"could not save station\"}");
+        return;
+      }
 
       if (playNow) {
         pendingTuneIdx = foundIdx;
@@ -2256,6 +2515,7 @@ void setupWebServer() {
         server.send(404, "text/plain", "No stations file");
         return;
       }
+      ScopedPlaybackPause playbackPause;
       server.streamFile(f, "application/json");
       f.close();
     });
@@ -2265,18 +2525,38 @@ void setupWebServer() {
         server.send(400, "application/json", "{\"error\":\"empty body\"}");
         return;
       }
+      String json = server.arg("plain");
+      if (json.length() > MAX_RESTORE_JSON_BYTES) {
+        server.send(413, "application/json", "{\"error\":\"backup file is too large\"}");
+        return;
+      }
+
+      ScopedPlaybackPause playbackPause;
       JsonDocument doc(&psramAllocator);
-      if (deserializeJson(doc, server.arg("plain")) || !doc.is<JsonArray>()) {
+      if (deserializeJson(doc, json) || !doc.is<JsonArray>()) {
         server.send(400, "application/json", "{\"error\":\"invalid json\"}");
         return;
       }
+      JsonArray source = doc.as<JsonArray>();
+      if (source.size() > MAX_STATIONS) {
+        server.send(400, "application/json", "{\"error\":\"too many stations\"}");
+        return;
+      }
+
       std::vector<Station> restored;
-      for (JsonObject obj : doc.as<JsonArray>()) {
+      restored.reserve(source.size());
+      for (JsonVariant entry : source) {
+        if (!entry.is<JsonObject>()) continue;
+        JsonObject obj = entry.as<JsonObject>();
         String name = obj["n"] | obj["name"] | "";
         String url  = obj["u"] | obj["url"]  | "";
         name.trim();
         url.trim();
         if (name.length() > 0 && isCompatibleStreamUrl(url)) {
+          if (name.length() > MAX_STATION_NAME_LENGTH) {
+            name.remove(MAX_STATION_NAME_LENGTH);
+          }
+
           bool fav = false;
           if (obj["f"].is<bool>()) {
             fav = obj["f"].as<bool>();
@@ -2291,28 +2571,20 @@ void setupWebServer() {
             cust = obj["isCustom"].as<bool>();
           }
 
-          bool duplicate = false;
-          for (Station& existing : restored) {
-            if (existing.url == url) {
-              existing.isFavorite = existing.isFavorite || fav;
-              existing.isCustom = existing.isCustom || cust;
-              duplicate = true;
-              break;
-            }
-          }
-          if (!duplicate) {
-            restored.push_back({ name, url, fav, cust });
-          }
+          appendOrMergeStation(restored, { name, url, fav, cust });
         }
       }
       if (restored.empty()) {
         server.send(400, "application/json", "{\"error\":\"no valid compatible stations\"}");
         return;
       }
+      if (!saveStationsToFS(restored)) {
+        server.send(500, "application/json", "{\"error\":\"could not save restored stations\"}");
+        return;
+      }
       stations = std::move(restored);
       stations.shrink_to_fit();
       currentIndex = 0;
-      saveStationsToFS();
       renderScreen();
       server.send(200, "application/json", "{\"ok\":true}");
     });
@@ -2440,6 +2712,24 @@ void setupWebServer() {
 // ==========================================
 // 9. Playback & Menu Navigation Logic
 // ==========================================
+void markCurrentStationFailed(const char* reason) {
+  if (stations.empty()) return;
+
+  Serial.printf("[STREAM] Station %d failed (%s): %s\n",
+                currentIndex + 1, reason, stations[currentIndex].url.c_str());
+  isLive = false;
+  streamDead = true;
+  reconnectAtTime = 0;
+  digitalWrite(AUDIO_MUTE, LOW);
+
+  if (failedStationCount < stations.size()) failedStationCount++;
+  pendingAdjacentTune = failedStationCount < stations.size();
+  adjacentTuneQueuedAt = pendingAdjacentTune ? millis() : 0;
+  if (currentScreen == SCREEN_PLAYER) {
+    renderScreen(pendingAdjacentTune ? "Stream Invalid - Skipping" : "No Working Stations");
+  }
+}
+
 void tuneToStation(int idx, bool isRetry) {
   if (stations.empty()) return;
   currentIndex = (idx + stations.size()) % stations.size();
@@ -2447,9 +2737,14 @@ void tuneToStation(int idx, bool isRetry) {
   streamDead = false;
   reconnectAtTime = 0;
 
+  if (!isRetry) {
+    failedStationCount = 0;
+    pendingAdjacentTune = false;
+    adjacentTuneQueuedAt = 0;
+  }
+
   if (!isCompatibleStreamUrl(stations[currentIndex].url)) {
-    streamDead = true;
-    renderScreen("Invalid Stream URL");
+    markCurrentStationFailed("unsupported or invalid URL");
     return;
   }
 
@@ -2469,7 +2764,9 @@ void tuneToStation(int idx, bool isRetry) {
   delay(20);
   digitalWrite(AUDIO_MUTE, HIGH);
 
-  audio.connecttohost(stations[currentIndex].url.c_str());
+  if (!audio.connecttohost(stations[currentIndex].url.c_str())) {
+    markCurrentStationFailed("connection start rejected");
+  }
 }
 
 void openFavoritesMenu() {
@@ -2537,10 +2834,9 @@ void handleMenuSelect() {
       prefs.end();
       renderScreen();
     } else if (menuCursor == 3) {
-      audio.stopSong();
       syncTop100IfDue(true);
       currentScreen = SCREEN_PLAYER;
-      tuneToStation(0, false);
+      renderScreen();
     } else if (menuCursor == 4) {
       renderScreen("Clearing WiFi...");
       prefs.begin("wifi", false);
@@ -2668,7 +2964,9 @@ void setup() {
   display.clearDisplay();
   display.display();
 
-  LittleFS.begin(true);
+  if (!LittleFS.begin(false)) {
+    Serial.println("[FS] LittleFS mount failed; preserving existing flash contents.");
+  }
   loadStationsFromFS();
 
   prefs.begin("wifi", true);
@@ -2716,6 +3014,7 @@ void setup() {
   syncTop100IfDue(false);
 
   audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
+  audio.setConnectionTimeout(AUDIO_CONNECT_TIMEOUT_MS, AUDIO_CONNECT_TIMEOUT_SSL_MS);
   audio.setVolume(currentVolume);
   audio.setTone(-3, 0, 2); // Gentle low-end trim (-3dB) & vocal presence (+2dB) for speech clarity
 
@@ -2777,6 +3076,16 @@ void loop() {
       currentScreen = SCREEN_PLAYER;
       tuneToStation(targetIdx, false);
     }
+  }
+
+  if (pendingAdjacentTune && !isStandby && !stations.empty() &&
+      millis() - adjacentTuneQueuedAt >= ADJACENT_FAILOVER_NOTICE_MS) {
+    pendingAdjacentTune = false;
+    adjacentTuneQueuedAt = 0;
+    reconnectAttempts = 0;
+    currentTrack = "";
+    marqueeOffset = 0;
+    tuneToStation(currentIndex + 1, true);
   }
 
   // ------------------------------------------
@@ -2855,9 +3164,10 @@ void loop() {
       tuneToStation(currentIndex, true);
     } else if (!streamDead && reconnectAtTime == 0) {
       if (!isLive && (millis() - tuneStartTime > CONNECT_TIMEOUT_MS)) {
+        Serial.printf("[STREAM] No audio data from %s within %lu ms; stopping.\n",
+                      stations[currentIndex].url.c_str(), CONNECT_TIMEOUT_MS);
         audio.stopSong();
-        streamDead = true;
-        if (currentScreen == SCREEN_PLAYER) renderScreen();
+        markCurrentStationFailed("no audio data before startup timeout");
       }
       else if (isLive && !audio.isRunning() && (millis() - lastStreamDataTime > DROP_DETECT_MS)) {
         isLive = false;
@@ -2866,7 +3176,7 @@ void loop() {
           reconnectAttempts++;
           reconnectAtTime = millis() + delayMs;
         } else {
-          streamDead = true;
+          markCurrentStationFailed("stream dropped after reconnect retries");
         }
         if (currentScreen == SCREEN_PLAYER) renderScreen();
       }
@@ -2976,9 +3286,14 @@ void loop() {
       enterStandby();
     } else if (holdStage == 1) {
       if (currentScreen == SCREEN_PLAYER && !stations.empty()) {
-        stations[currentIndex].isFavorite = !stations[currentIndex].isFavorite;
-        saveStationsToFS();
-        renderScreen(stations[currentIndex].isFavorite ? "Saved to Favorites!" : "Removed Favorite");
+        bool previousFavorite = stations[currentIndex].isFavorite;
+        stations[currentIndex].isFavorite = !previousFavorite;
+        if (saveStationsToFS()) {
+          renderScreen(stations[currentIndex].isFavorite ? "Saved to Favorites!" : "Removed Favorite");
+        } else {
+          stations[currentIndex].isFavorite = previousFavorite;
+          renderScreen("Save Failed");
+        }
       } else {
         currentScreen = SCREEN_PLAYER;
         renderScreen();
@@ -3042,7 +3357,7 @@ void audio_eof_stream(const char* info) {
     reconnectAttempts++;
     reconnectAtTime = millis() + delayMs;
   } else {
-    streamDead = true;
+    markCurrentStationFailed("stream ended after reconnect retries");
   }
   if (currentScreen == SCREEN_PLAYER) renderScreen();
 }
